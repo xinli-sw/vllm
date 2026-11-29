@@ -12,8 +12,8 @@ the point unchanged. The launcher runs detached on the submit host; its log is
 Environment:
   INFX_DIR      InferenceX launcher checkout prepared by setup_inferencex.py, with its
                 `uv sync --locked` .venv
-  K3VR_WORK     work directory holding matrix.json; runs go to $K3VR_WORK/runs
-                (default: cwd)
+  K3VR_WORK     work directory: matrix.json (generated on first use from the Kimi-K3
+                entry of configs/nvidia-master.yaml) and runs/ (default: cwd)
   RUNNER_PREFIX runner names of the cluster label in configs/runners.yaml
                 (default: vrnvl72-local, i.e. vrnvl72-local_0 .. _7)
 
@@ -39,23 +39,38 @@ E2E = Path(os.environ["INFX_DIR"]).resolve()
 K3VR = Path(os.environ.get("K3VR_WORK", ".")).resolve()
 PY = E2E / ".venv/bin/python"
 RUNNER_PREFIX = os.environ.get("RUNNER_PREFIX", "vrnvl72-local")
+CONFIG_KEY = "kimik3-fp4-vrnvl72-dynamo-vllm-agentic-dspark-mooncake-p8d16-disagg"
+
+
+def load_matrix() -> list[dict]:
+    """$K3VR_WORK/matrix.json, generated from the master config on first use."""
+    path = K3VR / "matrix.json"
+    if not path.exists() or path.stat().st_size == 0:
+        matrix = subprocess.run(
+            [str(PY), "-m", "infx.matrix.generate", "test-config"]
+            + ["--config-files", "configs/nvidia-master.yaml"]
+            + ["--config-keys", CONFIG_KEY],
+            cwd=E2E,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        K3VR.mkdir(parents=True, exist_ok=True)
+        path.write_text(matrix)
+    return json.loads(path.read_text())
 
 
 def matrix_entry(exp_name: str, eval_only: bool) -> dict:
     """The point's throughput entry, or with eval_only its eval-only entry if any."""
-    entries = [
-        e
-        for e in json.loads((K3VR / "matrix.json").read_text())
-        if e["exp-name"] == exp_name
-    ]
+    matrix = load_matrix()
+    entries = [e for e in matrix if e["exp-name"] == exp_name]
     for entry in entries:
         if bool(entry.get("eval-only")) == eval_only:
             return entry
     if entries:
         return entries[0]
-    raise SystemExit(
-        f"no matrix entry {exp_name!r}; have {[e['exp-name'] for e in entries]}"
-    )
+    names = sorted({e["exp-name"] for e in matrix})
+    raise SystemExit(f"no matrix entry {exp_name!r}; have {names}")
 
 
 def main() -> int:

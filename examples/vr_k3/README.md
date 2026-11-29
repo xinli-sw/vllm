@@ -58,8 +58,8 @@ frontend's `PYTHONPATH`; Python skips the missing directory, and the one module 
 overlay had (a conversation router, enabled by `DYN_CONV_ROUTER`) is not used by these
 recipes.
 
-Building the release image itself from this repository is future work; see
-[Future work](#future-work-build-the-base-image-from-source).
+If the release image is no longer available, build it from this checkout instead; see
+[Build the base image from source](#build-the-base-image-from-source).
 
 ## Prerequisites
 
@@ -106,6 +106,8 @@ NVIDIA_VISIBLE_DEVICES=void srun -N1 -A <SLURM_ACCOUNT> -p <SLURM_PARTITION> \
   --container-env=NVIDIA_VISIBLE_DEVICES --no-container-mount-home \
   --container-save=<IMAGE_DIR>/vllm-release-3f1bcfd82-aarch64-cu134.sqsh true
 ```
+
+If the registry has already dropped it, [build it from source](#build-the-base-image-from-source).
 
 ### 2. Smoke-test it on one node
 
@@ -166,10 +168,10 @@ about 30 minutes, mostly server startup:
 
 ```bash
 # GSM8K (lm-eval, 1,319 questions) on the c64 deployment
-python examples/vr_k3/run_point.py kimik3_p1x8ep8_d1x16_conc64_kvdram-mooncake \
+python3 examples/vr_k3/run_point.py kimik3_p1x8ep8_d1x16_conc64_kvdram-mooncake \
   --eval-only --image vllm-k3-vr-branch-<sha> --tag eval --runner 6
 # kimi-vendor tool-call schema suite (204 cases, each streamed and non-streamed) on the c8 deployment
-python examples/vr_k3/run_point.py kimik3_p1x8ep8_d1x16_conc8 \
+python3 examples/vr_k3/run_point.py kimik3_p1x8ep8_d1x16_conc8 \
   --eval-only --image vllm-k3-vr-branch-<sha> --tag eval --runner 7
 ```
 
@@ -187,7 +189,7 @@ in the published image, so expect the same there.
 ### 5. Compare with InferenceX
 
 ```bash
-python examples/vr_k3/summarize.py $K3VR_WORK/runs   # table and pareto.png vs inferencex_vr_targets.json
+python3 examples/vr_k3/summarize.py $K3VR_WORK/runs   # table and pareto.png vs inferencex_vr_targets.json
 ```
 
 ## Results
@@ -255,7 +257,8 @@ relative to the one behind the published points:
 | NCCL or MNNVL errors at decode start, or decode slower than expected | The job's nodes are not in one NVLink domain. If your Slurm places jobs in NVLink domains with `--segment`, run `setup_inferencex.py` again with `--segment`. |
 | Benchmark exits 127: `/infmax-workspace/benchmarks/srt_agentic.sh: No such file or directory` | The launch workspace is mounted into the job as `/infmax-workspace`; symlinks out of it do not resolve. `run_point.py` copies the launcher tree into each run directory. |
 | `ERROR: Missing srt-slurm submodule` | Run `git submodule update --init utils/srt-slurm` in `<INFX_DIR>`. |
-| `build_image.sh` stops with `the image's vLLM is not this branch's upstream snapshot` | `BASE_IMAGE` is not vLLM's release image of the upstream commit. Use the default or a saved copy of it. |
+| `build_image.sh` stops with `the image's vLLM is not this branch's upstream snapshot` | `BASE_IMAGE` is not vLLM's release image of the upstream commit. Use the default or a saved copy of it; for an image built by `image/build_from_source.sh`, set `OVERLAY=0`. |
+| `build_image.sh` stops with `the image's vLLM is not this branch` | `OVERLAY=0` is set but `BASE_IMAGE` was not built from this branch by `image/build_from_source.sh` (or `vllm/` changed since). Drop `OVERLAY=0` for the release image, or rebuild the base. |
 | Unit tests fail with `Invalid repository ID or local directory specified: 'facebook/opt-125m'` | The tests download small public models; the smoke test needs internet access from the node. |
 | `Unknown vLLM environment variable detected: VLLM_KIMI_K3_DS_T2P` (and `..._DS_LPC`) | Harmless. The recipe sets both to 0 for the published image; this branch does not have those features. |
 | `!! frameworks.vllm: expected ...` in the identity check | Informational. The recipe declares the version the image reports. |
@@ -269,13 +272,56 @@ How close to expect: at every point, p90 interactivity landed within 4% of Infer
 throughput per GPU within 1%. A p90 moves with a few slow requests, so read a few percent of
 interactivity difference as noise and check throughput per GPU first.
 
-## Future work: build the base image from source
+## Build the base image from source
 
-The base image is vLLM's release image of commit `3f1bcfd82`, built by vLLM's release
-pipeline from this repository's `docker/Dockerfile` (target `vllm-openai`) with the
-arguments of the job "Build release image - aarch64 - Rubin CUDA 13.4" in
-`.buildkite/release-pipeline.yaml`. Rebuilding it from this checkout, for when the registry
-no longer has it, is not part of this tutorial yet: it needs Docker with BuildKit (the
-Dockerfile uses cache and bind mounts), or the Dockerfile's steps reproduced in Pyxis
-containers, and neither path has been verified here. Until then, keep a copy of the
-release image (step 1).
+Use this when the registry no longer has the release image and you kept no copy. vLLM's
+release job builds that image with Docker from `docker/Dockerfile` (target `vllm-openai`,
+with the arguments of "Build release image - aarch64 - Rubin CUDA 13.4" in
+`.buildkite/release-pipeline.yaml`). [image/build_from_source.sh](image/build_from_source.sh)
+runs the same steps with the same pins in Pyxis containers on one compute node. As in the
+Dockerfile, the compiled parts are built in the release job's build image, the public
+PyTorch manylinux builder (`pytorch/manylinuxaarch64-builder`, pinned to the version the
+release image was built with), and installed into the public
+`nvidia/cuda:13.4.1-devel-ubuntu24.04` image. Requirements given as
+ranges are resolved to the versions the release image has
+([image/release-constraints.txt](image/release-constraints.txt), its package list), not to
+whatever is newest when you build, and the UCX that NIXL bundles, which NIXL's build script
+takes from a moving branch, is pinned to the commit the release image's UCX reports. The
+PyTorch nightly the branch pins (2.16.0.dev20261009)
+has to still be on PyTorch's nightly index. The compute node needs internet access to Docker
+Hub, the AlmaLinux and EPEL package repositories the builder uses, Ubuntu's package archive,
+PyPI, PyTorch's nightly index, GitHub, and the host FlashInfer downloads its prebuilt kernels
+from. The build has five stages ([image/source.sh](image/source.sh) has the steps):
+
+| Stage | In | Does |
+|---|---|---|
+| `builder` | the PyTorch manylinux builder | Python 3.12, PyTorch 2.16 nightly for CUDA 13.4 (`requirements/rubin-prerelease.txt`), `requirements/cuda.txt` and the build requirements, as the Dockerfile's `base` stage |
+| `wheels` | `builder` | Builds vLLM from this checkout (C++/CUDA extensions for compute capability 10.0, the SM100 family VR GPUs run; Rust parts; DeepGEMM), DeepEP, Triton from source (commit `3f6e4113`, with CUDA 13.4's `ptxas`) and NIXL with its UCX |
+| `system` | the CUDA image | Python 3.12, uv and the system packages of the Dockerfile's runtime stages |
+| `python` | `system` | PyTorch, `requirements/cuda.txt`, FlashInfer's kernels, GDRCopy |
+| `install` | `python` | The wheels from `wheels`, then the KV connectors |
+
+From the repository root:
+
+```bash
+sbatch -N1 --exclusive -t 02:30:00 -A <SLURM_ACCOUNT> -p <SLURM_PARTITION> \
+  --export=ALL,OUT_DIR=<IMAGE_DIR> examples/vr_k3/image/build_from_source.sh
+# its log ends with BASE_IMAGE=<IMAGE_DIR>/vllm-source-base-<sha>.sqsh; then
+BASE_IMAGE=<IMAGE_DIR>/vllm-source-base-<sha>.sqsh OVERLAY=0 \
+  SLURM_ACCOUNT=<SLURM_ACCOUNT> SLURM_PARTITION=<SLURM_PARTITION> OUT_DIR=<IMAGE_DIR> \
+  bash examples/vr_k3/build_image.sh      # prints IMAGE=vllm-k3-vr-source-<sha>
+```
+
+`OVERLAY=0` tells [build_image.sh](build_image.sh) that the image's vLLM is already this
+branch, so it only adds `/opt/k3`. Then continue from step 2 with the
+`vllm-k3-vr-source-<sha>` image. On a VR NVL72 node the build takes about 45 minutes once
+the job starts (most of it the `wheels` stage), and adding the layer about 5. An image
+built this way passed the smoke test and both evals (GSM8K 0.967, tool calls 0.983), and
+its Pareto points landed as close to InferenceX as the release image's: p90 interactivity
+within 2.4%, throughput per GPU within 0.6%.
+A failed stage can be rerun with the ones after it: add `START=<stage>` to `--export`, and
+the earlier stages' images under `<IMAGE_DIR>/.build/source/stages` (and, from `system` on,
+the wheels under `<IMAGE_DIR>/.build/source/scratch`) are reused. The build
+clones several repositories from GitHub, which sometimes refuses anonymous clones from a busy
+shared address, so the network-heavy steps are retried up to three times. `MAX_JOBS` sets
+the compile parallelism (default: a quarter of the node's CPUs).

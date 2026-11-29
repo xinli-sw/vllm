@@ -14,13 +14,7 @@ TAG=${2:-branch}
 shift $(( $# < 2 ? $# : 2 ))
 HERE=$(cd "$(dirname "$0")" && pwd)
 PY=$INFX_DIR/.venv/bin/python
-KEY=kimik3-fp4-vrnvl72-dynamo-vllm-agentic-dspark-mooncake-p8d16-disagg
 
-cd "$K3VR_WORK"
-if [ ! -s matrix.json ]; then
-  (cd "$INFX_DIR" && "$PY" -m infx.matrix.generate test-config \
-     --config-files configs/nvidia-master.yaml --config-keys "$KEY") > matrix.json
-fi
 runner=0
 for exp in \
   kimik3_p1x8ep8_d1x16_conc1 \
