@@ -1,0 +1,15 @@
+--- a/infx/launch/drivers/srt/collect.py
++++ b/infx/launch/drivers/srt/collect.py
+@@ -342,7 +342,11 @@
+                 if not request.is_agentic:
+                     copy_fixed_sequence_results(logs, run.workspace, request.result_filename)
+                 elif not power.agentx:
+-                    copy_agentic_results(infmax, run.workspace, request.result_filename)
++                    # The AgentX client writes its results under the job's logs/agentic.
++                    pattern = f"{request.result_filename}_conc*.json"
++                    found = sorted((logs / "agentic").rglob(pattern))
++                    source = infmax if any(infmax.glob(pattern)) or not found else found[0].parent
++                    copy_agentic_results(source, run.workspace, request.result_filename)
+             except ArtifactError as error:
+                 event.error(error)
+                 rc = rc or 1

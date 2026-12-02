@@ -1,0 +1,121 @@
+schema: 2
+name: tp2-c10
+resources:
+  gpu_type: vr200
+  gpus_per_node: 4
+dynamo:
+  install: false
+frontend:
+  type: dynamo
+  enable_multiple_frontends: false
+  args:
+    router-mode: round-robin
+  env:
+    DYN_TOKENIZER: fastokens
+    DYN_TOKENIZER_CACHE_BYTES: '1073741824'
+observability:
+  enabled: false
+  tachometer:
+    enabled: false
+engine:
+  type: vllm
+  connector: null
+health_check:
+  interval_seconds: 5
+  max_attempts: 1440
+roles:
+  agg:
+    nodes: 1
+    workers: 1
+    gpus: 2
+    args:
+      served-model-name: MiniMaxAI/MiniMax-M3.1-Flash
+      trust-remote-code: true
+      language-model-only: true
+      reasoning-parser: minimax_m3
+      dyn-reasoning-parser: minimax_m3
+      dyn-tool-call-parser: minimax_m3
+      dyn-default-thinking-mode: enabled
+      tensor-parallel-size: 2
+      pipeline-parallel-size: 1
+      block-size: 128
+      enable-prefix-caching: true
+      kv-cache-metrics: true
+      max-model-len: 1048576
+      stream-interval: 20
+      kv-cache-dtype: fp8
+      attention-config: '{"indexer_kv_dtype":"fp8"}'
+      disable-hybrid-kv-cache-manager: true
+      moe-backend: flashinfer_trtllm
+      kernel-config: '{"enable_flashinfer_autotune":true}'
+      numa-bind: true
+      numa-bind-nodes:
+      - 0
+      - 1
+      numa-bind-cpus:
+      - 0-83
+      - 88-167
+      max-num-batched-tokens: 16384
+      gpu-memory-utilization: 0.92
+      speculative-config: '{"method":"dspark","model":"/model/dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","rejection_sample_method":"block","attention_backend":"FLASH_ATTN","kv_cache_dtype":"fp8"}'
+      max-num-seqs: 4
+      compilation-config: '{"cudagraph_mode":"FULL","cudagraph_capture_sizes":[1,8],"mode":0}'
+      max-cudagraph-capture-size: 8
+      async-scheduling: true
+    env:
+      PYTHONNOUSERSITE: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPYCACHEPREFIX: /tmp/python-pycache
+      TMPDIR: /tmp
+      HF_HUB_OFFLINE: '1'
+      VLLM_RPC_BASE_PATH: /tmp
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '600'
+      VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: '600'
+      VLLM_LOG_STATS_INTERVAL: '10'
+      VLLM_FLOAT32_MATMUL_PRECISION: high
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+      VLLM_FLASHINFER_ALLREDUCE_BACKEND: trtllm
+      VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: /tmp/fi-autotune-cache
+      VLLM_MXFP8_CUBLASLT_MIN_M: '36'
+      NCCL_CUMEM_ENABLE: '1'
+      NCCL_MNNVL_ENABLE: '1'
+      NCCL_NVLS_ENABLE: '1'
+      NCCL_ALGO: Ring
+      NCCL_MIN_NCHANNELS: '64'
+      VLLM_USE_LOCALITY_DOMAINS: '1'
+      # Mode Q (the static FC2 input scale) needs a FlashInfer whose TRT-LLM NVFP4 MoE
+      # ops take per_token_scale_gemm2; 0.7.6's do not, and vLLM stops at startup with
+      # it. Uncomment it with such a FlashInfer.
+      # VLLM_NVFP4_MOE_STATIC_FC2_SCALE: '1'
+      VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS: '1'
+      VLLM_MOE_LOCALIZE_BACKFILL: '0'
+      VLLM_MINIMAX_M3_SCORER_ONE_WAVE: '1'
+    gpu_indices:
+    - 0
+    - 2
+benchmark:
+  env:
+    AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'vllm:'
+    AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: '0'
+identity:
+  frameworks:
+    dynamo: 1.5.0
+host_setup:
+  commands:
+  - bash -eo pipefail -c 'nvidia-smi --query-gpu=clocks.mem --format=csv,noheader,nounits | tee /dev/stderr | awk -v want= '"'"'BEGIN
+    {n=0; bad=0} {n++; if (n == 1) first = $1; if ($1 !~ /^[0-9]+$/ || $1 != first || (want != "" && $1 != want)) bad=1}
+    END {exit (n == 0 || bad)}'"'"''
+  teardown:
+  - bash -eo pipefail -c 'nvidia-smi --query-gpu=clocks.mem --format=csv,noheader,nounits | tee /dev/stderr | awk -v want= '"'"'BEGIN
+    {n=0; bad=0} {n++; if (n == 1) first = $1; if ($1 !~ /^[0-9]+$/ || $1 != first || (want != "" && $1 != want)) bad=1}
+    END {exit (n == 0 || bad)}'"'"''
+  nodes: workers
+  ignore_failure: false
+srun_options:
+  cpu-bind: none
+telemetry:
+  startup_timeout_seconds: 180

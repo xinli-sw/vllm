@@ -1,0 +1,341 @@
+{
+ "note": "How this tutorial's recipes (inferencex/*.yaml) and configuration entries (inferencex/minimaxm31flash-vrnvl72.yaml) differ from the ones behind the published InferenceX VR NVL72 points. Points are named by concurrency (c8 = agg-tp8-c8, ..., c640 = disagg-4pdep2-1ddep8-c640). changes: what the tutorial's recipes set differently, and why. left_out: components of the published image that this branch does not include, by function, with how many settings each had and what runs instead. branch_env: the variables the recipes set that upstream vLLM (image/UPSTREAM) does not read and this branch does (check_recipes.py checks that the checkout reads every recipe variable). config_entry_changes: the InferenceX configuration entries. Everything else in the recipes is as published.",
+ "changes": [
+  {
+   "what": "MoE backend of the DEP decode",
+   "points": "c126, c640 (decode)",
+   "recipes_set": "kernel-config \"moe_backend\": \"deep_gemm_mega_moe\"",
+   "why": "the published decode ran MegaMoE experts that this branch does not include (left_out); this is vLLM's vendored DeepGEMM MegaMoE"
+  },
+  {
+   "what": "hybrid KV cache manager",
+   "points": "c126, c240, c640 (prefill, decode)",
+   "recipes_set": "on: disable-hybrid-kv-cache-manager: true removed",
+   "why": "the drafter-KV pool (next row) needs it"
+  },
+  {
+   "what": "drafter KV cache",
+   "points": "c126, c240, c640 (prefill, decode)",
+   "recipes_set": "VLLM_DRAFT_KV_POOL=1, VLLM_DFLASH_DRAFT_KV_TAIL=1",
+   "why": "this branch's design for the drafter's KV cache: its own block pool under the hybrid KV cache manager, with Mooncake store hits and loads only for the window before the end of each request. It replaces the published image's own drafter-KV store layout (left_out)"
+  },
+  {
+   "what": "NVFP4 MegaMoE row staging",
+   "points": "c126, c640 (prefill, decode); c240 (decode)",
+   "recipes_set": "VLLM_MEGAMOE_NVFP4_ROW_STAGING=1",
+   "why": "on this branch the row-block kernel that stages the NVFP4 MegaMoE inputs is opt-in; the published image used it by default"
+  },
+  {
+   "what": "settings this branch reads under its own names",
+   "points": "as listed",
+   "recipes_set": [
+    {
+     "name": "VLLM_KV_CONTIG_ALLOC",
+     "points": "c126, c240, c640 (prefill, decode)"
+    },
+    {
+     "name": "VLLM_KV_CONTIG_POOL",
+     "points": "c126, c640 (prefill, decode)"
+    },
+    {
+     "name": "VLLM_SHORT_PREFILL_SLOT",
+     "points": "c126, c240, c640 (prefill)"
+    },
+    {
+     "name": "VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS",
+     "points": "c126, c240, c640 (prefill)"
+    },
+    {
+     "name": "VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER",
+     "points": "c126, c240, c640 (prefill)"
+    },
+    {
+     "name": "VLLM_MOONCAKE_STORE_FAST_LOOKUP",
+     "points": "c240 (prefill)"
+    },
+    {
+     "name": "VLLM_MOONCAKE_STORE_EGM_COALESCE",
+     "points": "c126, c240, c640 (prefill)"
+    },
+    {
+     "name": "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY",
+     "points": "c126, c240, c640 (prefill)"
+    },
+    {
+     "name": "VLLM_MINIMAX_M3_SCORER_ONE_WAVE",
+     "points": "c10, c14"
+    },
+    {
+     "name": "VLLM_MINIMAX_M3_DEP_FUSED_NORM",
+     "points": "c126, c640 (prefill, decode)"
+    },
+    {
+     "name": "VLLM_MINIMAX_M3_DEP_TOPK_PDL",
+     "points": "c126, c640 (prefill, decode)"
+    },
+    {
+     "name": "VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH",
+     "points": "c126, c640 (prefill, decode)"
+    },
+    {
+     "name": "VLLM_MINIMAX_M3_DEP_QKV_PDL_OVER_CUBLASLT",
+     "points": "c126, c640 (decode)"
+    },
+    {
+     "name": "VLLM_NVFP4_MOE_STATIC_FC2_SCALE",
+     "points": "c10, c14, c240 (prefill); commented out (next rows)"
+    }
+   ],
+   "why": "the published image read the same settings under its own names; the values are the published ones"
+  },
+  {
+   "what": "static FC2 input scale (mode Q of the locality-domain NVFP4 MoE)",
+   "points": "c10, c14, c240 (prefill)",
+   "recipes_set": "VLLM_NVFP4_MOE_STATIC_FC2_SCALE: '1', commented out",
+   "why": "mode Q needs a FlashInfer whose TRT-LLM NVFP4 MoE ops take per_token_scale_gemm2, and the image's FlashInfer 0.7.6's do not. Unlike the rest of the locality-domain MoE it does not fall back: vLLM stops at startup with it. Uncomment it with such a FlashInfer"
+  },
+  {
+   "what": "static FC2 input scale in c240's decode role",
+   "points": "c240 (decode)",
+   "recipes_set": "not set",
+   "why": "c240's decode runs vLLM's DeepGEMM MegaMoE (moe-backend deep_gemm_mega_moe), which always quantizes the FC2 input with the checkpoint's fixed scale. Only the FlashInfer TRT-LLM NVFP4 MoE reads the setting, so it cannot engage there"
+  },
+  {
+   "what": "UCX_MODULE_DIR",
+   "points": "c8; c126, c240, c640 (prefill, decode)",
+   "recipes_set": "/usr/local/lib/python3.14/dist-packages/nixl_cu13.libs/ucx",
+   "why": "where NIXL's bundled UCX is in the release image, whose Python is 3.14"
+  },
+  {
+   "what": "memory clock check (host_setup commands and teardown)",
+   "points": "all six",
+   "recipes_set": "every GPU reports the same memory clock, and the value of setup_inferencex.py --mem-clock-mhz if given",
+   "why": "the right memory clock depends on the platform, so the tutorial fixes none. The check does not set clocks; it fails the job if the GPUs report different memory clocks (or not the one given)"
+  },
+  {
+   "what": "EGM provider services (egm-p-s0 .. egm-d-s1)",
+   "points": "c126, c240, c640",
+   "recipes_set": "python3 -u /opt/vr_m31/bin/egm_provider.py --hostname {node_ip} --master {infra_ip}:{master_port} --size-gib N --numa-nodes S",
+   "why": "vLLM's Mooncake EGM provider example (examples/disaggregated/mooncake_store/egm_provider.py, in the image at /opt/vr_m31/bin) in place of the published image's provider, with the same pool sizes (scaled by setup_inferencex.py when asked), NUMA nodes and CUDA_VISIBLE_DEVICES. It does not drop the page cache before it pins its pool"
+  },
+  {
+   "what": "Mooncake store cache_prefix",
+   "points": "c126, c640 (prefill, decode)",
+   "recipes_set": "m31-vr-c126, m31-vr-c640",
+   "why": "a name for the store's keys only, the same in both roles; the store lives for one job"
+  }
+ ],
+ "left_out": [
+  {
+   "component": "low-latency decode path",
+   "points": "c8, c10, c14",
+   "settings": "2 arguments (--hf-overrides, --additional-config) and 2 environment variables per recipe",
+   "instead": "vLLM's MiniMax-M3 model as is (MiniMaxM3SparseForConditionalGeneration from the checkpoint's config.json)"
+  },
+  {
+   "component": "low-bit all-reduce for prefill",
+   "points": "c10",
+   "settings": "3 environment variables",
+   "instead": "vLLM's all-reduce"
+  },
+  {
+   "component": "MegaMoE decode experts",
+   "points": "c126, c640 (decode)",
+   "settings": "the moe_backend value and 4 environment variables per recipe",
+   "instead": "vLLM's DeepGEMM MegaMoE (deep_gemm_mega_moe)"
+  },
+  {
+   "component": "replacement MegaMoE decode kernels",
+   "points": "c240 (decode)",
+   "settings": "4 environment variables",
+   "instead": "the kernels of vLLM's DeepGEMM MegaMoE (deep_gemm_mega_moe)"
+  },
+  {
+   "component": "a separate MegaMoE kernel build for prefill",
+   "points": "c126, c640 (prefill)",
+   "settings": "3 environment variables per recipe",
+   "instead": "vLLM's vendored DeepGEMM MegaMoE"
+  },
+  {
+   "component": "a MegaMoE prefill kernel for large batches",
+   "points": "c126, c640 (prefill)",
+   "settings": "2 environment variables per recipe",
+   "instead": "vLLM's vendored DeepGEMM MegaMoE for every batch"
+  },
+  {
+   "component": "the shared expert on a side partition of the GPU",
+   "points": "c126, c640 (prefill, decode)",
+   "settings": "1 environment variable per role",
+   "instead": "vLLM's DeepGEMM MegaMoE fuses the shared expert"
+  },
+  {
+   "component": "NVFP4 pre-quantization for the FlashInfer all-to-all",
+   "points": "c240 (prefill)",
+   "settings": "1 environment variable",
+   "instead": "the stock all-to-all path: it needs a FlashInfer all-to-all (MoeAlltoAll) that the image's FlashInfer 0.7.6 no longer has"
+  },
+  {
+   "component": "the published image's own FlashInfer build",
+   "points": "c8, c10, c14; c240 (prefill, decode)",
+   "settings": "1 environment variable per role",
+   "instead": "the image's FlashInfer 0.7.6"
+  },
+  {
+   "component": "the published image's drafter-KV store layout",
+   "points": "c126, c240, c640",
+   "settings": "5 environment variables in each prefill role; 2 in the decode role of c126 and c640, 1 in c240's",
+   "instead": "VLLM_DRAFT_KV_POOL and VLLM_DFLASH_DRAFT_KV_TAIL (changes)"
+  },
+  {
+   "component": "a switch that reserved the MiniMax-M3 prefill workspace during memory profiling",
+   "points": "c126, c640 (prefill, decode)",
+   "settings": "1 environment variable per role",
+   "instead": "upstream vLLM reserves it itself, with no switch (https://github.com/vllm-project/vllm/pull/64856)"
+  },
+  {
+   "component": "other features of the published image: scheduling, a fused draft sampler, decode and engine-step paths, data-parallel load balancing, NIXL transfer posting, KV-event and lease handling, CPU pinning, GC tuning, logging, an ahead-of-time compile switch and a checkpoint page-cache drop",
+   "points": "all six",
+   "settings": "34 environment variables: c8 1, c10 5, c14 4, c126 13 (prefill) and 24 (decode), c240 3 and 7, c640 13 and 28",
+   "instead": "nothing in vLLM reads them. The MultiConnector KV-event drain is unconditional on this branch. c126 keeps its drop-ckpt-cache service, which drops the checkpoint's page cache; c640 has no such service"
+  }
+ ],
+ "branch_env": [
+  {
+   "name": "VLLM_DFLASH_DRAFT_KV_TAIL",
+   "points": "c126, c240, c640",
+   "what": "Mooncake store lookups and loads need drafter KV only for the window before the end of each request"
+  },
+  {
+   "name": "VLLM_DRAFT_KV_POOL",
+   "points": "c126, c240, c640",
+   "what": "the DSpark drafter's KV cache in its own block pool (needs the hybrid KV cache manager)"
+  },
+  {
+   "name": "VLLM_KV_CONTIG_ALLOC",
+   "points": "c126, c240, c640",
+   "what": "prefer contiguous block-ID runs for large KV-cache allocations"
+  },
+  {
+   "name": "VLLM_KV_CONTIG_POOL",
+   "points": "c126, c640",
+   "what": "search the whole GPU KV pool for contiguous runs, and extend a request's last run in place"
+  },
+  {
+   "name": "VLLM_MEGAMOE_NVFP4_ROW_STAGING",
+   "points": "c126, c240, c640",
+   "what": "stage the NVFP4 MegaMoE inputs with the row-block kernel"
+  },
+  {
+   "name": "VLLM_MINIMAX_M3_DEP_FUSED_NORM",
+   "points": "c126, c640",
+   "what": "at TP 1, the pre-attention residual add, norm and MXFP8 quantize as one kernel"
+  },
+  {
+   "name": "VLLM_MINIMAX_M3_DEP_QKV_PDL_OVER_CUBLASLT",
+   "points": "c126, c640",
+   "what": "the PDL qkv GEMM also takes the GEMMs VLLM_MXFP8_CUBLASLT_MIN_M sends to cuBLASLt"
+  },
+  {
+   "name": "VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH",
+   "points": "c126, c640",
+   "what": "at TP 1, the qkv MXFP8 GEMM launched with PDL, prefetching this fraction of its weight into L2 (needs a FlashInfer newer than 0.7.6; inert on this image)"
+  },
+  {
+   "name": "VLLM_MINIMAX_M3_DEP_TOPK_PDL",
+   "points": "c126, c640",
+   "what": "the MegaMoE router's sigmoid top-k through a PDL-launched kernel"
+  },
+  {
+   "name": "VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB",
+   "points": "c126, c640",
+   "what": "one prefill indexer score buffer of this many MiB, reserved during profiling"
+  },
+  {
+   "name": "VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS",
+   "points": "c126, c640",
+   "what": "NVFP4 KV cache prefill: workspace for this many query tokens, longer prefills in chunks"
+  },
+  {
+   "name": "VLLM_MINIMAX_M3_SCORER_ONE_WAVE",
+   "points": "c10, c14",
+   "what": "decode index scorer at batch 1: one wave of CTAs"
+  },
+  {
+   "name": "VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS",
+   "points": "c8, c10, c14, c240",
+   "what": "locality-domain NVFP4 MoE: free the full-width weights after sharding"
+  },
+  {
+   "name": "VLLM_MOONCAKE_STORE_EGM_COALESCE",
+   "points": "c126, c240, c640",
+   "what": "move each Mooncake store key as one copy through an HBM staging pool under the EGM store pool"
+  },
+  {
+   "name": "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY",
+   "points": "c126, c240, c640",
+   "what": "debug: compare 1 in N coalesced store calls byte for byte (0: never)"
+  },
+  {
+   "name": "VLLM_MOONCAKE_STORE_FAST_LOOKUP",
+   "points": "c240",
+   "what": "Mooncake store prefix lookups without per-block Python"
+  },
+  {
+   "name": "VLLM_MXFP8_CUBLASLT_MIN_M",
+   "points": "c10, c14, c126, c240, c640",
+   "what": "send MXFP8 GEMMs with at least this many tokens to cuBLASLt"
+  },
+  {
+   "name": "VLLM_SHORT_PREFILL_SLOT",
+   "points": "c126, c240, c640",
+   "what": "keep one long-prefill slice of the token budget for short waiting requests"
+  },
+  {
+   "name": "VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS",
+   "points": "c126, c240, c640",
+   "what": "cap on the short-request scan's connector lookups per step"
+  },
+  {
+   "name": "VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER",
+   "points": "c126, c240, c640",
+   "what": "spread the short-request scan's repeated lookups over this many more steps"
+  }
+ ],
+ "config_entry_changes": [
+  {
+   "entry": "all six",
+   "key": "image",
+   "published": "the published image",
+   "adapted": "vllm-m31-vr-branch (each run passes --image)",
+   "reason": "image: this tutorial builds its own from public sources"
+  },
+  {
+   "entry": "all six",
+   "key": "runner",
+   "published": "the publishing cluster's label",
+   "adapted": "cluster:vrnvl72-local",
+   "reason": "cluster record written by setup_inferencex.py"
+  },
+  {
+   "entry": "c8, c10, c14",
+   "key": "search-space.num-nodes",
+   "published": "2, 1, 1",
+   "adapted": null,
+   "reason": "schema: InferenceX 129ca31a derives the node count from gpus-per-worker"
+  },
+  {
+   "entry": "all six",
+   "key": "worker/prefill/decode.gpus-per-worker",
+   "published": null,
+   "adapted": "the role's tp",
+   "reason": "schema: required by InferenceX 129ca31a"
+  },
+  {
+   "entry": "c126, c240, c640",
+   "key": "agentic-coding[].dram-utilization",
+   "published": 1.0,
+   "adapted": null,
+   "reason": "schema: no longer a field in InferenceX 129ca31a (1.0 was the default)"
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+{
+  "source": "InferenceX results (https://inferencex.semianalysis.com), MiniMax-M3.1-Flash, agentic traces, VR200, Dynamo vLLM",
+  "system": "Vera Rubin NVL72 (Dynamo vLLM), fp4, DSpark (mtp)",
+  "note": "tput_per_gpu is the site's tok/s per GPU (input + output) over all GPUs of the deployment; p90_interactivity is tok/s/user",
+  "points": [
+    {"conc": 8, "recipe": "agg-tp8-c8", "gpus": 8, "layout": "1 x TP8 (aggregated, 2 nodes)", "kv_offload": false, "p90_interactivity": 1204.82, "tput_per_gpu": 8964.94, "ttft_p50": 0.279, "ttft_p90": 3.022, "date": "2026-11-11"},
+    {"conc": 10, "recipe": "agg-tp2-c10", "gpus": 2, "layout": "1 x TP2 (aggregated)", "kv_offload": false, "p90_interactivity": 806.45, "tput_per_gpu": 38498.3, "ttft_p50": 0.403, "ttft_p90": 4.232, "date": "2026-11-11"},
+    {"conc": 14, "recipe": "agg-tp4-c14", "gpus": 4, "layout": "1 x TP4 (aggregated)", "kv_offload": false, "p90_interactivity": 1098.9, "tput_per_gpu": 22911.13, "ttft_p50": 0.327, "ttft_p90": 3.701, "date": "2026-11-11"},
+    {"conc": 126, "recipe": "disagg-1pdep2-1ddep8-c126", "gpus": 10, "layout": "1P DEP2 / 1D DEP8", "kv_offload": true, "p90_interactivity": 510.2, "tput_per_gpu": 85252.97, "ttft_p50": 0.595, "ttft_p90": 3.666, "date": "2026-11-11"},
+    {"conc": 240, "recipe": "disagg-1pdep2-1ddep8-c240", "gpus": 10, "layout": "1P DEP2 / 1D DEP8", "kv_offload": true, "p90_interactivity": 429.18, "tput_per_gpu": 174997.79, "ttft_p50": 1.143, "ttft_p90": 2.234, "date": "2026-11-11"},
+    {"conc": 640, "recipe": "disagg-4pdep2-1ddep8-c640", "gpus": 16, "layout": "4P DEP2 / 1D DEP8", "kv_offload": true, "p90_interactivity": 375.94, "tput_per_gpu": 254868.82, "ttft_p50": 1.686, "ttft_p90": 6.814, "date": "2026-11-11"}
+  ]
+}

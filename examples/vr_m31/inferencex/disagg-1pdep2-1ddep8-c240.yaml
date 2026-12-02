@@ -1,0 +1,394 @@
+schema: 2
+name: 1pdep2-1ddep8-c240
+resources:
+  gpu_type: vr200
+  gpus_per_node: 4
+  spread_workers: true
+frontend:
+  type: dynamo
+  enable_multiple_frontends: false
+  args:
+    router-mode: kv
+    router-temperature: '0'
+    router-session-affinity-ttl-secs: 14400
+    kv-cache-block-size: 128
+  env:
+    DYN_TOKENIZER: fastokens
+    DYN_TOKENIZER_CACHE_BYTES: '1073741824'
+observability:
+  enabled: false
+  tachometer:
+    enabled: false
+engine:
+  type: vllm
+  connector: null
+health_check:
+  interval_seconds: 5
+  max_attempts: 1440
+roles:
+  prefill:
+    nodes: 1
+    workers: 1
+    gpus: 2
+    kv_events:
+      buffer_steps: 16
+    args:
+      served-model-name: MiniMaxAI/MiniMax-M3.1-Flash
+      trust-remote-code: true
+      language-model-only: true
+      reasoning-parser: minimax_m3
+      dyn-reasoning-parser: minimax_m3
+      dyn-tool-call-parser: minimax_m3
+      router-mode: kv
+      router-kv-overlap-score-credit: 16
+      router-predicted-ttl-secs: 7200
+      tensor-parallel-size: 1
+      data-parallel-size: 2
+      enable-expert-parallel: true
+      all2all-backend: flashinfer_nvlink_one_sided
+      pipeline-parallel-size: 1
+      block-size: 128
+      enable-prefix-caching: true
+      kv-cache-metrics: true
+      max-model-len: 1048576
+      stream-interval: 20
+      kv-cache-dtype: nvfp4
+      attention-config: '{"indexer_kv_dtype":"nvfp4","use_prefill_query_quantization":true}'
+      moe-backend: flashinfer_trtllm
+      kernel-config: '{"enable_flashinfer_autotune":true}'
+      numa-bind: true
+      numa-bind-nodes:
+      - 0
+      - 1
+      numa-bind-cpus:
+      - 0-87
+      - 88-175
+      max-num-seqs: 32
+      max-num-batched-tokens: 16384
+      long-prefill-token-threshold: 4096
+      long-prefill-token-threshold-adaptive: true
+      gpu-memory-utilization: 0.94
+      compilation-config: '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512]}'
+      max-cudagraph-capture-size: 512
+      cudagraph-metrics: true
+      enable-cumem-allocator: true
+      enable-logging-iteration-details: true
+      speculative-config: '{"method":"dspark","model":"/model/dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","rejection_sample_method":"block","attention_backend":"FLASH_ATTN","kv_cache_dtype":"fp8"}'
+      kv-transfer-config: '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"kv_lease_duration":180}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"lookup_async":false}}]}}'
+    env:
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn,dynamo_kv_router::indexer::radix_tree=error
+      PYTHONNOUSERSITE: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPYCACHEPREFIX: /tmp/python-pycache
+      TMPDIR: /tmp
+      HF_HUB_OFFLINE: '1'
+      VLLM_RPC_BASE_PATH: /tmp
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '600'
+      VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: '600'
+      VLLM_LOG_STATS_INTERVAL: '10'
+      VLLM_FLOAT32_MATMUL_PRECISION: high
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+      VLLM_FLASHINFER_ALLREDUCE_BACKEND: trtllm
+      VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: /tmp/fi-autotune-cache
+      VLLM_MXFP8_CUBLASLT_MIN_M: '36'
+      VLLM_USE_NCCL_SYMM_MEM: '0'
+      VLLM_ALLREDUCE_USE_SYMM_MEM: '0'
+      NCCL_CUMEM_ENABLE: '1'
+      NCCL_MNNVL_ENABLE: '1'
+      NCCL_NVLS_ENABLE: '1'
+      NCCL_ALGO: Ring
+      NCCL_MIN_NCHANNELS: '64'
+      NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE: '0'
+      VLLM_USE_LOCALITY_DOMAINS: '1'
+      # Mode Q (the static FC2 input scale) needs a FlashInfer whose TRT-LLM NVFP4 MoE
+      # ops take per_token_scale_gemm2; 0.7.6's do not, and vLLM stops at startup with
+      # it. Uncomment it with such a FlashInfer.
+      # VLLM_NVFP4_MOE_STATIC_FC2_SCALE: '1'
+      VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS: '1'
+      VLLM_MOE_LOCALIZE_BACKFILL: '0'
+      UCX_NET_DEVICES: eth0
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_MEMTYPE_CACHE: n
+      UCX_RNDV_PIPELINE_ERROR_HANDLING: y
+      UCX_MODULE_DIR: /usr/local/lib/python3.14/dist-packages/nixl_cu13.libs/ucx
+      WITH_NVIDIA_PEERMEM: '0'
+      MC_GID_INDEX: '0'
+      MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
+      MC_STORE_CLIENT_METRIC: '1'
+      MC_STORE_CLIENT_METRIC_INTERVAL: '5'
+      MC_TE_METRIC: '1'
+      VLLM_MOONCAKE_LOAD_RECV_THREADS: '20'
+      # NVLink transport set by the store config; discovery would install RDMA on the HCAs.
+      MC_MS_AUTO_DISC: '0'
+      VLLM_MOONCAKE_STORE_EGM_COALESCE: '1'
+      VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY: '0'
+      UCX_PROTO_INFO: y
+      VLLM_KV_CONTIG_ALLOC: '1'
+      GLOG_log_year_in_prefix: 'false'
+      VLLM_SHORT_PREFILL_SLOT: '1'
+      VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS: '16'
+      VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER: '16'
+      VLLM_MOONCAKE_STORE_FAST_LOOKUP: '1'
+      VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: '16384'
+      VLLM_DRAFT_KV_POOL: '1'
+      VLLM_DFLASH_DRAFT_KV_TAIL: '1'
+    gpu_indices:
+    - 0
+    - 2
+  decode:
+    nodes: 2
+    workers: 1
+    gpus: 8
+    args:
+      served-model-name: MiniMaxAI/MiniMax-M3.1-Flash
+      trust-remote-code: true
+      language-model-only: true
+      reasoning-parser: minimax_m3
+      dyn-reasoning-parser: minimax_m3
+      dyn-tool-call-parser: minimax_m3
+      dyn-default-thinking-mode: enabled
+      tensor-parallel-size: 1
+      data-parallel-size: 8
+      enable-expert-parallel: true
+      all2all-backend: flashinfer_nvlink_one_sided
+      pipeline-parallel-size: 1
+      block-size: 128
+      enable-prefix-caching: true
+      kv-cache-metrics: true
+      max-model-len: 1048576
+      stream-interval: 20
+      kv-cache-dtype: nvfp4
+      attention-config: '{"indexer_kv_dtype":"nvfp4","use_prefill_query_quantization":true}'
+      moe-backend: deep_gemm_mega_moe
+      kernel-config: '{"enable_flashinfer_autotune":true}'
+      numa-bind: true
+      numa-bind-nodes:
+      - 0
+      - 0
+      - 1
+      - 1
+      numa-bind-cpus:
+      - 0-43
+      - 44-87
+      - 88-131
+      - 132-175
+      max-num-seqs: 12
+      max-num-batched-tokens: 8192
+      gpu-memory-utilization: 0.92
+      num-gpu-blocks-override: 42245
+      compilation-config: '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,160,192,256,320,384,448,512]}'
+      max-cudagraph-capture-size: 512
+      cudagraph-metrics: true
+      enable-cumem-allocator: true
+      enable-logging-iteration-details: true
+      speculative-config: '{"method":"dspark","model":"/model/dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","rejection_sample_method":"block","attention_backend":"FLASH_ATTN","kv_cache_dtype":"fp8"}'
+      kv-transfer-config: '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"kv_lease_duration":180}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"enable_lookup":false}}]}}'
+    env:
+      GLOG_log_year_in_prefix: 'false'
+      PYTHONNOUSERSITE: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPYCACHEPREFIX: /tmp/python-pycache
+      TMPDIR: /tmp
+      HF_HUB_OFFLINE: '1'
+      VLLM_RPC_BASE_PATH: /tmp
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '600'
+      VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: '600'
+      VLLM_LOG_STATS_INTERVAL: '10'
+      VLLM_FLOAT32_MATMUL_PRECISION: high
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+      VLLM_FLASHINFER_ALLREDUCE_BACKEND: trtllm
+      VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: /tmp/fi-autotune-cache
+      VLLM_MXFP8_CUBLASLT_MIN_M: '36'
+      VLLM_USE_NCCL_SYMM_MEM: '0'
+      VLLM_ALLREDUCE_USE_SYMM_MEM: '0'
+      NCCL_CUMEM_ENABLE: '1'
+      NCCL_MNNVL_ENABLE: '1'
+      NCCL_NVLS_ENABLE: '1'
+      NCCL_ALGO: Ring
+      NCCL_MIN_NCHANNELS: '64'
+      NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE: '0'
+      VLLM_USE_LOCALITY_DOMAINS: '1'
+      VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS: '1'
+      VLLM_MOE_LOCALIZE_BACKFILL: '0'
+      UCX_NET_DEVICES: eth0
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_MEMTYPE_CACHE: n
+      UCX_RNDV_PIPELINE_ERROR_HANDLING: y
+      UCX_MODULE_DIR: /usr/local/lib/python3.14/dist-packages/nixl_cu13.libs/ucx
+      WITH_NVIDIA_PEERMEM: '0'
+      MC_GID_INDEX: '0'
+      MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
+      MC_STORE_CLIENT_METRIC: '1'
+      MC_STORE_CLIENT_METRIC_INTERVAL: '5'
+      MC_TE_METRIC: '1'
+      VLLM_MOONCAKE_LOAD_RECV_THREADS: '20'
+      UCX_PROTO_INFO: y
+      VLLM_KV_CONTIG_ALLOC: '1'
+      CUTE_DSL_ARCH: sm_107a
+      MC_MS_AUTO_DISC: '0'
+      VLLM_DRAFT_KV_POOL: '1'
+      VLLM_DFLASH_DRAFT_KV_TAIL: '1'
+      VLLM_MEGAMOE_NVFP4_ROW_STAGING: '1'
+benchmark:
+  env:
+    AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'vllm:'
+    AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: '0'
+dynamo:
+  install: false
+services:
+- name: mooncake-master
+  type: mooncake-master
+  args:
+  # Mooncake size classes require an eviction watermark below the full-store ratio.
+  - --eviction_high_watermark_ratio=0.945
+  - --eviction_ratio=0.005
+  env:
+    GLOG_log_year_in_prefix: 'false'
+  options:
+    store_config:
+      metadata_server: P2PHANDSHAKE
+      # Ranks mount no segment: the egm-* providers hold the pool, read over NVLink.
+      global_segment_size: 0
+      local_buffer_size: 1GB
+      protocol: nvlink
+      device_name: ''
+      mode: standalone-store
+      enable_offload: false
+- name: egm-p-s0
+  type: generic
+  command:
+  - python3
+  - -u
+  - /opt/vr_m31/bin/egm_provider.py
+  - --hostname
+  - '{node_ip}'
+  - --master
+  - '{infra_ip}:{master_port}'
+  - --size-gib
+  - '339'
+  - --numa-nodes
+  - '0'
+  env:
+    CUDA_VISIBLE_DEVICES: '1'
+    MC_MS_AUTO_DISC: '0'
+    GLOG_log_year_in_prefix: 'false'
+  placement:
+    node: prefill
+  start: before_workers
+  critical: true
+  readiness:
+    log:
+      pattern: EGM provider ready
+    timeout_seconds: 900
+  cpus_per_task: 352
+  cpu_bind: none
+- name: egm-p-s1
+  type: generic
+  command:
+  - python3
+  - -u
+  - /opt/vr_m31/bin/egm_provider.py
+  - --hostname
+  - '{node_ip}'
+  - --master
+  - '{infra_ip}:{master_port}'
+  - --size-gib
+  - '339'
+  - --numa-nodes
+  - '1'
+  env:
+    CUDA_VISIBLE_DEVICES: '3'
+    MC_MS_AUTO_DISC: '0'
+    GLOG_log_year_in_prefix: 'false'
+  placement:
+    node: prefill
+  start: before_workers
+  critical: true
+  readiness:
+    log:
+      pattern: EGM provider ready
+    timeout_seconds: 900
+  cpus_per_task: 352
+  cpu_bind: none
+- name: egm-d-s0
+  type: generic
+  command:
+  - python3
+  - -u
+  - /opt/vr_m31/bin/egm_provider.py
+  - --hostname
+  - '{node_ip}'
+  - --master
+  - '{infra_ip}:{master_port}'
+  - --size-gib
+  - '562'
+  - --numa-nodes
+  - '0'
+  env:
+    CUDA_VISIBLE_DEVICES: '0'
+    MC_MS_AUTO_DISC: '0'
+    GLOG_log_year_in_prefix: 'false'
+  placement:
+    node: decode
+  start: before_workers
+  critical: true
+  readiness:
+    log:
+      pattern: EGM provider ready
+    timeout_seconds: 900
+  cpus_per_task: 352
+  cpu_bind: none
+- name: egm-d-s1
+  type: generic
+  command:
+  - python3
+  - -u
+  - /opt/vr_m31/bin/egm_provider.py
+  - --hostname
+  - '{node_ip}'
+  - --master
+  - '{infra_ip}:{master_port}'
+  - --size-gib
+  - '562'
+  - --numa-nodes
+  - '1'
+  env:
+    CUDA_VISIBLE_DEVICES: '2'
+    MC_MS_AUTO_DISC: '0'
+    GLOG_log_year_in_prefix: 'false'
+  placement:
+    node: decode
+  start: before_workers
+  critical: true
+  readiness:
+    log:
+      pattern: EGM provider ready
+    timeout_seconds: 900
+  cpus_per_task: 352
+  cpu_bind: none
+identity:
+  frameworks:
+    dynamo: 1.5.0
+host_setup:
+  commands:
+  - bash -eo pipefail -c 'nvidia-smi --query-gpu=clocks.mem --format=csv,noheader,nounits | tee /dev/stderr | awk -v want= '"'"'BEGIN
+    {n=0; bad=0} {n++; if (n == 1) first = $1; if ($1 !~ /^[0-9]+$/ || $1 != first || (want != "" && $1 != want)) bad=1}
+    END {exit (n == 0 || bad)}'"'"''
+  teardown:
+  - bash -eo pipefail -c 'nvidia-smi --query-gpu=clocks.mem --format=csv,noheader,nounits | tee /dev/stderr | awk -v want= '"'"'BEGIN
+    {n=0; bad=0} {n++; if (n == 1) first = $1; if ($1 !~ /^[0-9]+$/ || $1 != first || (want != "" && $1 != want)) bad=1}
+    END {exit (n == 0 || bad)}'"'"''
+  nodes: workers
+  ignore_failure: false
+srun_options:
+  cpu-bind: none
+telemetry:
+  startup_timeout_seconds: 180
