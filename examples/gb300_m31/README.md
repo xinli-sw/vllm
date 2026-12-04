@@ -8,9 +8,12 @@ that launch, follow and compare the points are that tutorial's, and this one add
 differs on GB300. Read the VR tutorial's [What runs](../vr_m31/README.md#what-runs) for the
 workload and the terms.
 
-**Status:** the two aggregated points (c4, c18) are measured with this branch, the
-published image and upstream vLLM; this branch is within 2.5% of the published numbers at
-both. The four disaggregated points are being measured; their rows say TBD.
+**Status:** all six points are measured with this branch. At c4, c18, c260 and c340 it is
+within 2.5% of the published numbers. At c590 and c950 it falls short by more than half,
+because without the published image's Mooncake build the Mooncake store keeps its pool in
+host memory instead of GPU memory. The published image, run with its pool in host memory
+too, falls short at c590 by the same amount, and this branch is within 3.5% of it
+([Results](#results)).
 
 Unlike the VR points, the published GB300 recipes are public: they are in InferenceX at the
 commit this tutorial pins, next to their configuration entries. So this tutorial ships no
@@ -221,7 +224,7 @@ Mooncake 0.3.14 as the KV offload backend of the disaggregated points.
 
 | Gap | Points | What runs instead |
 | --- | --- | --- |
-| The Mooncake store's pool in GPU memory | c260, c340, c590, c950 | The store keeps its pool in host memory. The `published_hostmem` series measures this change alone, on the published image. |
+| The Mooncake store's pool in GPU memory | c260, c340, c590, c950 | The store keeps its pool in host memory. The `published_hostmem` series measures this change alone, on the published image: about 2% at c340, more than half the throughput at c590 ([Results](#results)). |
 | MXFP8 attention output ([vllm-project/MSA#49](https://github.com/vllm-project/MSA/pull/49)) | c260, c340, c590, c950 (both roles) | The MSA kernels that vLLM pins do not have it yet, so `VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT=1` declines with one warning: attention writes BF16, which is then quantized for `o_proj`. |
 | Newer software | all six | vLLM's upstream base is `217c2e30e` instead of `153dc046`, Python 3.14 instead of 3.12, FlashInfer 0.7.6 instead of 0.7.4. This can move numbers either way. |
 
@@ -230,7 +233,7 @@ Mooncake 0.3.14 as the KV offload backend of the disaggregated points.
 Measured with InferenceX's launcher as this tutorial runs it, on GB300 NVL72 nodes, next to the published InferenceX
 points ([inferencex_gb300_targets.json](inferencex_gb300_targets.json), 2026-11-25). Throughput
 is tokens per second per GPU (input + output) over all GPUs of the deployment; interactivity
-is p90 tokens per second per user. TBD is a point not measured yet.
+is p90 tokens per second per user. "not run" is a point we did not measure.
 
 Throughput (tok/s/GPU):
 
@@ -238,10 +241,10 @@ Throughput (tok/s/GPU):
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | c4 | 8 | 5,512.7 | 5,649.2 (+2.5%) | - | 5,391.9 (-2.2%) | cannot start |
 | c18 | 4 | 34,692.0 | 34,506.6 (-0.5%) | - | 34,808.1 (+0.3%) | 31,578.2 (-9.0%) |
-| c260 | 20 | 94,530.1 | TBD | TBD | TBD | - |
-| c340 | 20 | 117,040.7 | TBD | TBD | TBD | - |
-| c590 | 24 | 164,037.2 | TBD | TBD | TBD | - |
-| c950 | 32 | 179,857.2 | TBD | TBD | TBD | - |
+| c260 | 20 | 94,530.1 | not run | not run | 94,123.7 (-0.4%) | - |
+| c340 | 20 | 117,040.7 | not run | 114,658.4 (-2.0%) | 114,179.7 (-2.4%) | - |
+| c590 | 24 | 164,037.2 | not run | 75,346.3 (-54.1%) | 72,815.2 (-55.6%) | - |
+| c950 | 32 | 179,857.2 | not run | not run | 61,209.7 (-66.0%) | - |
 
 p90 interactivity (tok/s/user):
 
@@ -249,13 +252,30 @@ p90 interactivity (tok/s/user):
 | --- | ---: | ---: | ---: | ---: | ---: |
 | c4 | 813.0 | 798.6 (-1.8%) | - | 827.5 (+1.8%) | cannot start |
 | c18 | 581.4 | 578.6 (-0.5%) | - | 580.9 (-0.1%) | 477.2 (-17.9%) |
-| c260 | 398.4 | TBD | TBD | TBD | - |
-| c340 | 383.1 | TBD | TBD | TBD | - |
-| c590 | 322.6 | TBD | TBD | TBD | - |
-| c950 | 261.8 | TBD | TBD | TBD | - |
+| c260 | 398.4 | not run | not run | 399.3 (+0.2%) | - |
+| c340 | 383.1 | not run | 381.3 (-0.5%) | 383.6 (+0.1%) | - |
+| c590 | 322.6 | not run | 356.2 (+10.4%) | 361.5 (+12.1%) | - |
+| c950 | 261.8 | not run | not run | 340.4 (+30.0%) | - |
 
-- The published image lands within 2.5% of InferenceX at both points, so these runs are
+- The published image lands within 2.5% of InferenceX at c4 and c18, so these runs are
   comparable with the published numbers.
+- At c260 and c340 this branch is within 2.5% of InferenceX. At c340 it is within 0.6% of
+  the published image run with the same host-memory store (`published_hostmem`), so keeping
+  the store's pool in host memory costs about 2% there. TTFT p50 / p90 at c340 was 1.56 /
+  3.69 s (`published_hostmem`) and 1.50 / 3.66 s (this branch); at c260, 0.85 / 2.04 s.
+- At c590 and c950 the host-memory store limits every image. Nearly all reused context then
+  comes from the store (about 89% of prefix hits at c590 and 77% at c950, against 2-7% from
+  GPU memory), and the servers' input rate levels off at 2.2 to 2.8 million tokens per
+  second whether one (c340), two (c590) or four (c950) prefill workers serve it. Requests
+  queue at the frontend (about 60 waiting throughout; TTFT p50 25.8 s at c590 and 52.5 s at
+  c950), and p90 interactivity is higher than published only because fewer requests run at
+  once. The published image with the same store misses c590 by the same amount, and this
+  branch is within 3.4% of its throughput and 1.5% of its interactivity. How far a
+  host-memory store falls short depends on the network between the nodes, so these two
+  points can differ on your cluster. The `published` series, with the pool in GPU memory,
+  was not run at the disaggregated points.
+- The tutorial's own scripts, run as this README describes, gave this branch 34,694.5
+  tok/s/GPU and 584.4 p90 at c18, within 0.6% of the run in the table.
 - At c18, this branch is 10.2% ahead of upstream vLLM in throughput and 21.7% in p90
   interactivity, with the same recipe apart from the decode setting. TTFT p50 / p90 was
   1.23 / 8.15 s (published image), 1.15 / 8.11 s (this branch) and 3.30 / 12.68 s
@@ -264,8 +284,9 @@ p90 interactivity (tok/s/user):
   requests finish in the window (875 with the published image, 816 with this branch); this
   branch's interactivity is the higher one.
 - Every run lost some requests to `InvalidInferenceResultError` (a response without
-  content), the same number on every image at a point: 203 at c18 and 46 at c4. The
-  published image's c18 run also lost 45 to connection and HTTP errors.
+  content), the same number on every image at a point: 203 at c18, 46 at c4, 2,914 at c260,
+  3,789 at c340, 6,554 at c590 and 10,533 at c950. The published image's c18 run also lost
+  45 to connection and HTTP errors.
 - Upstream vLLM `217c2e30e` cannot start c4 as published: "MiniMax-M3 does not support an
   NVFP4 KV cache with tensor_parallel_size=8 yet" (each rank holds 8 query heads and its
   NVFP4 attention kernels need 16). This branch pads the heads
@@ -289,6 +310,7 @@ except for its EGM and `eth0` rows. On GB300 also:
 | Binding a disaggregated point fails on `frontend.worker_selection` | The point uses a published recipe as is; InferenceX `129ca31a`'s srt-slurm rejects that field. Run the series' points with `run_point.py`, whose recipes move it (step 3). |
 | A disaggregated worker fails while it sets up the Mooncake store's HBM pool | A recipe with `hbm_pool` on an image with public Mooncake. Only the `published` series keeps the pool; run this branch as the `branch` series. |
 | NCCL, UCX, NVSHMEM or Mooncake cannot open `mlx5_0` | Your RDMA devices are named otherwise. Run `setup_inferencex.py` again with `--rdma-devices`. |
+| `uv sync --locked` or the launcher fails with `Failed to read from zip file` | uv's download cache is on a shared file system that returned truncated archives. Set `UV_CACHE_DIR` to a local disk for both the setup and the launcher, then run `uv sync --locked` again. |
 | `run_point.py` stops with `matrix.json has no GB300 entries` | `M31VR_WORK` is the VR tutorial's work directory. Use one of its own for GB300. |
 | Upstream vLLM: `MiniMax-M3 does not support an NVFP4 KV cache with tensor_parallel_size=8 yet` | Expected at c4 ([Results](#results)); the `stock` series runs c18 only. |
 | Upstream vLLM: the `latency_specialized` decode backend asks for an fp8 (E4M3) KV cache and indexer cache | The published aggregated recipe on upstream vLLM. Run upstream as the `stock` series, whose recipe leaves `decode_backend` out. |
