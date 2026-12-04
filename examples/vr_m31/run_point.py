@@ -51,6 +51,8 @@ E2E = Path(os.environ["INFX_DIR"]).resolve()
 WORK = Path(os.environ.get("M31VR_WORK", ".")).resolve()
 PY = E2E / ".venv/bin/python"
 RUNNER_PREFIX = os.environ.get("RUNNER_PREFIX", "vrnvl72-local")
+# The tutorial that launches the points: it labels the runs (BENCHMARK_REF, TEST_NAME).
+TUTORIAL = "vr_m31"
 CONFIG_PREFIX = "minimaxm31flash-fp4-vrnvl72-dynamo-vllm-agentic-dspark-"
 POINTS = (
     "tp8-c8",
@@ -224,9 +226,9 @@ def main() -> int:
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPYCACHEPREFIX": "/tmp/inferencex-pycache",
             "NODE_COUNT": str(cfg["node-count"]),
-            "BENCHMARK_REF": "vr_m31-tutorial",
+            "BENCHMARK_REF": f"{TUTORIAL}-tutorial",
             "PR_NUMBER": "",
-            "TEST_NAME": f"vr_m31-{label}",
+            "TEST_NAME": f"{TUTORIAL}-{label}",
             "PREFILL_GPUS_PER_WORKER": str(p.get("gpus-per-worker", "")),
             "PREFILL_NUM_WORKERS": str(p["num-worker"]),
             "PREFILL_TP": str(p["tp"]),

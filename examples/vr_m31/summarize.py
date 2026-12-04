@@ -2,19 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Compare measured MiniMax-M3.1-Flash VR AgentX points with InferenceX's rows.
+"""Compare measured MiniMax-M3.1-Flash AgentX points with InferenceX's rows.
 
 Reads every AgentX result (<run dir>/<result name>_conc<N>.json, which InferenceX's
 launcher copies to the top of the run directory) of the given runs, and prints one
 Markdown row per point: p90 interactivity (tok/s/user) and throughput per GPU (all
 GPUs, input + output), each next to the published value and the difference. With
-matplotlib, it also writes a Pareto plot.
+matplotlib, it also writes a Pareto plot. The default targets are the VR NVL72
+points; examples/gb300_m31 passes its own with --targets and --title.
 
 Usage:
 
 ```
 summarize.py RUNS [RUNS ...] [--targets inferencex_vr_targets.json]
-    [--label-by tag|image] [--csv out.csv] [--plot pareto.png]
+    [--label-by tag|image] [--csv out.csv] [--plot pareto.png] [--title TITLE]
 ```
 
 RUNS is $M31VR_WORK/runs (every run in it) or one run directory. Only the top of each
@@ -30,7 +31,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # Display names of run tags (run_point.py --tag); other labels print as they are.
-NAMES = {"branch": "this branch", "stock": "upstream vLLM (stock)"}
+NAMES = {
+    "branch": "this branch",
+    "stock": "upstream vLLM (stock)",
+    "published": "published image",
+    "published_hostmem": "published image, store in host memory",
+}
+TITLE = "MiniMax-M3.1-Flash FP4, VR NVL72, Dynamo + vLLM, AgentX"
 
 
 def result_files(base: Path) -> list[Path]:
@@ -94,6 +101,7 @@ def main() -> int:
     parser.add_argument("--label-by", choices=("tag", "image"), default="tag")
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--plot", type=Path)
+    parser.add_argument("--title", default=TITLE, help="title of the plot")
     args = parser.parse_args()
 
     targets = {p["conc"]: p for p in json.loads(args.targets.read_text())["points"]}
@@ -170,7 +178,7 @@ def main() -> int:
         ticks = [5000, 10000, 20000, 50000, 100000, 200000, 500000]
         ax.set_yticks(ticks, [f"{t:,}" for t in ticks])
         ax.minorticks_off()
-        ax.set_title("MiniMax-M3.1-Flash FP4, VR NVL72, Dynamo + vLLM, AgentX")
+        ax.set_title(args.title)
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8)
         fig.tight_layout()

@@ -18,6 +18,9 @@ vLLM's DeepGEMM MegaMoE where the published ones used other MegaMoE kernels.
 the numbers this tutorial produces are what this branch does with public components.
 [Results](#results) has the numbers measured so far.
 
+[../gb300_m31](../gb300_m31) runs the published GB300 NVL72 points the same way, with this
+tutorial's image and scripts.
+
 ## What runs
 
 Each point is one Dynamo deployment of MiniMax-M3.1-Flash in FP4 with its DSpark draft model

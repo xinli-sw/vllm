@@ -1,0 +1,13 @@
+{
+  "source": "InferenceX results (https://inferencex.semianalysis.com), MiniMax-M3.1-Flash, agentic traces, GB300, Dynamo vLLM (CUDA 13.5 image)",
+  "system": "GB300 NVL72 (Dynamo vLLM), fp4, DSpark (mtp)",
+  "note": "tput_per_gpu is the site's tok/s per GPU (input + output) over all GPUs of the deployment; p90_interactivity is tok/s/user",
+  "points": [
+    {"conc": 4, "recipe": "agg-cu135-variants.yaml:override_tp8_c4", "gpus": 8, "layout": "1 x TP8 (aggregated, 2 nodes)", "kv_offload": false, "p90_interactivity": 813.0, "tput_per_gpu": 5512.7, "ttft_p50": 0.09, "ttft_p90": 0.2, "date": "2026-11-25"},
+    {"conc": 18, "recipe": "agg-cu135-variants.yaml:override_tp4_c18", "gpus": 4, "layout": "1 x TP4 (aggregated)", "kv_offload": false, "p90_interactivity": 581.4, "tput_per_gpu": 34692.0, "ttft_p50": 1.19, "ttft_p90": 8.46, "date": "2026-11-25"},
+    {"conc": 260, "recipe": "disagg-cu135-variants.yaml:override_1p1d_dep16_c260", "gpus": 20, "layout": "1P DEP4 / 1D DEP16", "kv_offload": true, "p90_interactivity": 398.4, "tput_per_gpu": 94530.1, "ttft_p50": 0.79, "ttft_p90": 1.85, "date": "2026-11-25"},
+    {"conc": 340, "recipe": "disagg-cu135-variants.yaml:override_1p1d_dep16_c340", "gpus": 20, "layout": "1P DEP4 / 1D DEP16", "kv_offload": true, "p90_interactivity": 383.1, "tput_per_gpu": 117040.7, "ttft_p50": 1.13, "ttft_p90": 2.55, "date": "2026-11-25"},
+    {"conc": 590, "recipe": "disagg-cu135-variants.yaml:override_2p1d_dep16_c590", "gpus": 24, "layout": "2P DEP4 / 1D DEP16", "kv_offload": true, "p90_interactivity": 322.6, "tput_per_gpu": 164037.2, "ttft_p50": 1.47, "ttft_p90": 3.04, "date": "2026-11-25"},
+    {"conc": 950, "recipe": "disagg-cu135-variants.yaml:override_4p1d_dep16_c950", "gpus": 32, "layout": "4P DEP4 / 1D DEP16", "kv_offload": true, "p90_interactivity": 261.8, "tput_per_gpu": 179857.2, "ttft_p50": 2.56, "ttft_p90": 7.12, "date": "2026-11-25"}
+  ]
+}
