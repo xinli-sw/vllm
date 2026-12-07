@@ -64,6 +64,9 @@ class TransferJob:
     dst_spec: LoadStoreSpec
     # Load only: completed before this step's forward pass.
     sync: bool = False
+    # Load only (glm53/prestore): prefetches (earlier steps) whose staging rows
+    # hold this load's remote (lent) chunks.
+    prefetch_ids: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -97,6 +100,18 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
+    # Exclusive tier: store jobs (in store_jobs) that demote blocks the GPU
+    # prefix cache evicted in this step. Workers submit them before the
+    # forward and order the step's kernels after them (no host wait).
+    demote_jobs: set[int] = field(default_factory=set)
+    # glm53/prestore: same-step loads are stream-ordered (the step's kernels
+    # wait on their copies; no host wait).
+    prestore: bool = False
+    # glm53/prestore: prefetch id -> remote chunk ids to READ into staging rows
+    # now (a same-step load consumes them in a later step), and prefetches to
+    # drop unconsumed.
+    prefetch_jobs: dict[int, list[int]] = field(default_factory=dict)
+    prefetch_releases: set[int] = field(default_factory=set)
 
 
 @dataclass

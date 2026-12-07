@@ -712,6 +712,12 @@ class DeepSeekV32IndexerDecodeMetadata:
     write_max_decode_len: int = 0
     indices: torch.Tensor | None = None
     query_start_loc: torch.Tensor | None = None
+    # GLM-5.3 dattn4: this step's split of the decode rows over the attention TP
+    # group (glm53_idxsplit.SplitPlan), or None.
+    tp_split: Any | None = None
+    # GLM-5.3 #7 (gvrfix): this step's split of the keys over the attention TP
+    # group (glm53_ksplit.KeyPlan), or None.
+    key_split: Any | None = None
 
 
 @dataclass
@@ -1190,6 +1196,49 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
         # DCP not supported yet
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+
+        # GLM-5.3 dattn4: split the decode indexer over the attention TP group
+        # (by rows: glm53_idxsplit; by keys: glm53_ksplit, #7).
+        self.idx_split = None
+        self.key_split = None
+        from vllm.model_executor.layers import glm53_idxsplit, glm53_ksplit
+
+        if (
+            (glm53_idxsplit.enabled() or glm53_ksplit.enabled())
+            and self.supports_varlen
+            and self.dcp_world_size == 1
+            and not self.use_pcp
+            and self.compress_ratio == 1
+            and glm53_idxsplit.any_eligible(self.layer_names)
+        ):
+            from vllm.distributed import (
+                get_tensor_model_parallel_rank,
+                get_tensor_model_parallel_world_size,
+            )
+
+            tp_size = get_tensor_model_parallel_world_size()
+            if tp_size > 1 and glm53_idxsplit.enabled():
+                self.idx_split = glm53_idxsplit.SplitPlanner(
+                    self.device,
+                    max_tokens=max_decode_tokens,
+                    block_table_width=block_table_width,
+                    rows_per_req=next_n,
+                    num_sms=self.num_sms,
+                    block_size=self.kv_cache_spec.num_states,
+                    world=tp_size,
+                    rank=get_tensor_model_parallel_rank(),
+                )
+            if tp_size == 4 and glm53_ksplit.enabled():
+                self.key_split = glm53_ksplit.KeyPlanner(
+                    self.device,
+                    max_tokens=max_decode_tokens,
+                    block_table_width=block_table_width,
+                    max_model_len=self.vllm_config.model_config.max_model_len,
+                    num_sms=self.num_sms,
+                    block_size=self.kv_cache_spec.num_states,
+                    world=tp_size,
+                    rank=get_tensor_model_parallel_rank(),
+                )
 
     def _dcp_localize_decode_seq_lens(
         self,
@@ -1771,6 +1820,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
 
             decode_indices = None
+            # GLM-5.3 c1fuse C: no kernel of the c1v S2 / S3 graphs reads this step's device metadata.
+            from vllm.v1.worker.gpu.spec_decode import c1fuse as _c1f
+
+            c1f_skip = _c1f.meta_skip() and _c1f.meta_sched_rows(self) is not None
             if self.supports_varlen:
                 from vllm.v1.attention.ops.metadata import (
                     _indexer_decode_metadata_kernel,
@@ -1781,7 +1834,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     num_decodes,
                     num_decode_tokens + triton.cdiv(capacity - num_decode_tokens, 256),
                 )
-                _indexer_decode_metadata_kernel[(grid,)](
+                rows_args = (
                     query_start_loc,
                     seq_lens,
                     block_table,
@@ -1795,9 +1848,33 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     capacity,
                     block_table.stride(0),
                     self.expanded_block_table_buffer.stride(0),
-                    BLOCK_COLS=block_table.shape[1],
-                    num_warps=4,
                 )
+                rows_cols = block_table.shape[1]
+                if c1f_skip:
+                    _c1f.meta_defer(
+                        lambda: _indexer_decode_metadata_kernel[(grid,)](
+                            *rows_args, BLOCK_COLS=rows_cols, num_warps=4
+                        )
+                    )
+                    if _c1f.meta_poison():
+                        self.decode_seq_lens_buffer.fill_(1)
+                        self.expanded_block_table_buffer[:num_decode_tokens].fill_(0)
+                        self.decode_lens_buffer[:num_decode_tokens].fill_(2)
+                        self.decode_indices_buffer[:num_decode_tokens].copy_(
+                            self.arange_buffer[:num_decode_tokens].flip(0)
+                        )
+                        self.per_req_decode_lens_buffer[:num_decodes].fill_(1)
+                        if self.idx_split is not None:
+                            # The row-split plan is not built either (below).
+                            self.idx_split._packed.fill_(0)
+                            self.idx_split.seq_lens.fill_(0)
+                            self.idx_split.block_table.fill_(0)
+                            if self.idx_split.schedule is not None:
+                                self.idx_split.schedule.fill_(0)
+                else:
+                    _indexer_decode_metadata_kernel[(grid,)](
+                        *rows_args, BLOCK_COLS=rows_cols, num_warps=4
+                    )
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
                 block_table = self.expanded_block_table_buffer[:num_decode_tokens]
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
@@ -1867,14 +1944,84 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
             if current_platform.is_cuda() and has_deep_gemm():
-                metadata = get_paged_mqa_logits_metadata(
-                    seq_lens,
-                    self.kv_cache_spec.num_states,
-                    self.num_sms,
-                    indices=decode_indices,
+                if c1f_skip:
+                    sched_rows = _c1f.meta_sched_rows(self)
+                    schedule_metadata = self.scheduler_metadata_buffer[:sched_rows]
+                    sched_seq_lens, sched_indices = seq_lens, decode_indices
+                    sched_out = schedule_metadata
+
+                    def _c1f_schedule():
+                        sched_out[:] = get_paged_mqa_logits_metadata(
+                            sched_seq_lens,
+                            self.kv_cache_spec.num_states,
+                            self.num_sms,
+                            indices=sched_indices,
+                        )
+
+                    _c1f.meta_defer(_c1f_schedule)
+                    if _c1f.meta_poison():
+                        schedule_metadata.fill_(0)
+                else:
+                    metadata = get_paged_mqa_logits_metadata(
+                        seq_lens,
+                        self.kv_cache_spec.num_states,
+                        self.num_sms,
+                        indices=decode_indices,
+                    )
+                    schedule_metadata = self.scheduler_metadata_buffer[
+                        : metadata.shape[0]
+                    ]
+                    schedule_metadata[:] = metadata
+                    _c1f.meta_sched_rows(self, int(metadata.shape[0]))
+
+            tp_split = None
+            if (
+                self.idx_split is not None
+                and self.supports_varlen
+                and global_seq_lens_for_decode is None
+                # c1fuse C: a 4-row c1v step (< the split's min rows: its plan is unread even on the stock path)
+                and not c1f_skip
+            ):
+                tp_split = self.idx_split.build(
+                    query_start_loc_cpu,
+                    num_decodes,
+                    num_decode_tokens,
+                    common_attn_metadata.seq_lens_cpu_upper_bound,
+                    self.decode_seq_lens_buffer,
+                    self.expanded_block_table_buffer,
+                    common_attn_metadata.max_seq_len,
                 )
-                schedule_metadata = self.scheduler_metadata_buffer[: metadata.shape[0]]
-                schedule_metadata[:] = metadata
+
+            from vllm.model_executor.layers import glm53_ksplit
+
+            key_split = None
+            if (
+                self.key_split is not None
+                and self.supports_varlen
+                and global_seq_lens_for_decode is None
+                and glm53_ksplit.min_rows() <= num_decode_tokens <= glm53_ksplit.max_rows()
+            ):
+                key_split = self.key_split.build(
+                    query_start_loc_cpu,
+                    num_decodes,
+                    num_decode_tokens,
+                    self.decode_seq_lens_buffer,
+                    self.expanded_block_table_buffer,
+                    decode_indices,
+                )
+            if self.key_split is not None and glm53_ksplit.policy():
+                # `auto`: this step's path, from the scheduled context lengths (the
+                # same on every rank of the TP group); re-selects the FULL graphs.
+                glm53_ksplit.decide(
+                    key_split is not None,
+                    query_start_loc_cpu,
+                    num_decodes,
+                    num_decode_tokens,
+                    common_attn_metadata.seq_lens_cpu_upper_bound,
+                    common_attn_metadata.max_seq_len,
+                    None if tp_split is None else self.idx_split.rows_per_req,
+                    self.key_split.rank,
+                )
 
             decode_metadata = DeepSeekV32IndexerDecodeMetadata(
                 block_table=block_table,
@@ -1888,6 +2035,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode_is_uniform=write_is_uniform,
                 write_max_decode_len=max_decode_len,
                 query_start_loc=common_attn_metadata.query_start_loc[: num_decodes + 1],
+                tp_split=tp_split,
+                key_split=key_split,
             )
 
         attn_metadata = DeepseekV32IndexerMetadata(
@@ -1923,6 +2072,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # the request block table (at the indexer kernel's page size). build()
         # may copy it into a builder buffer, so re-derive it for this batch.
         decode.block_table.copy_(metadata.block_table[: metadata.num_decode_tokens])
+        # The in-place draft rows are not the rows the split plans described.
+        decode.tp_split = None
+        decode.key_split = None
         if decode.indices is not None:
             decode.indices.copy_(self.arange_buffer[: metadata.num_decode_tokens])
         if decode.per_req_decode_lens is not None:

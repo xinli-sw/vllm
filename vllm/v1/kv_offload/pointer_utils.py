@@ -50,6 +50,49 @@ def iter_pointer_groups(
         dev_ptr_offset += group_size * n_data_refs
 
 
+def slice_device_pointers(
+    device_ptrs: DevicePointers, positions: np.ndarray
+) -> DevicePointers:
+    """The pointers of a subset of a transfer's blocks.
+
+    positions are sorted indices into the transfer's blocks, counted over its
+    groups in order (the order of its CPU-side block ids). The result keeps the
+    group structure (empty groups included) and the per-group data refs; it
+    assumes one GPU block per offloaded chunk (block_indices are dropped).
+    """
+    positions = np.asarray(positions, dtype=np.int64)
+    ptr_parts: list[np.ndarray] = []
+    size_parts: list[np.ndarray] = []
+    counts: list[int] = []
+    blk_offset = 0
+    ptr_offset = 0
+    for group_size, n_refs in zip(
+        device_ptrs.group_block_counts, device_ptrs.group_data_ref_counts
+    ):
+        lo = int(np.searchsorted(positions, blk_offset))
+        hi = int(np.searchsorted(positions, blk_offset + group_size))
+        sel = positions[lo:hi] - blk_offset
+        counts.append(len(sel))
+        if len(sel):
+            span = slice(ptr_offset, ptr_offset + group_size * n_refs)
+            ptr_parts.append(
+                device_ptrs.ptrs[span].reshape(n_refs, group_size)[:, sel].ravel()
+            )
+            size_parts.append(
+                device_ptrs.sizes[span].reshape(n_refs, group_size)[:, sel].ravel()
+            )
+        blk_offset += group_size
+        ptr_offset += group_size * n_refs
+    assert sum(counts) == len(positions), "positions out of range"
+    return DevicePointers(
+        ptrs=np.concatenate(ptr_parts) if ptr_parts else np.empty(0, np.uint64),
+        sizes=np.concatenate(size_parts) if size_parts else np.empty(0, np.uint64),
+        group_block_counts=tuple(counts),
+        group_data_ref_counts=tuple(device_ptrs.group_data_ref_counts),
+        block_indices=tuple(0 for _ in counts),
+    )
+
+
 def resolve_device_pointers(
     device_spec: GPULoadStoreSpec,
     kv_caches: CanonicalKVCaches,

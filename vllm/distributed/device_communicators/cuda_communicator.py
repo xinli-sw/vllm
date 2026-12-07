@@ -386,6 +386,27 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    def get_all2all_manager(self, backend: str | None = None):
+        """The group's all2all manager, or (epcomm) an extra manager for another
+        backend: a draft MoE on a framework all2all next to a target MoE-EP
+        megakernel (all2all "passthrough"). Created on first use, which must be
+        at the same point on every rank of the group (manager init is
+        collective)."""
+        if backend is None or backend == self.all2all_backend:
+            return self.all2all_manager
+        extra = self.__dict__.setdefault("_extra_all2all_managers", {})
+        if backend not in extra:
+            if backend == "flashinfer_nvlink_one_sided":
+                from .all2all import FlashInferNVLinkOneSidedManager
+
+                extra[backend] = FlashInferNVLinkOneSidedManager(self.cpu_group)
+            else:
+                raise ValueError(
+                    f"no extra all2all manager for backend {backend!r} "
+                    f"(group backend {self.all2all_backend!r})"
+                )
+        return extra[backend]
+
     def all_reduce(self, input_):
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (

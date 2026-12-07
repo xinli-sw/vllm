@@ -515,6 +515,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         connector = self._connectors[self._requests_to_connector[request.request_id]]
         return connector.get_loaded_kv_cache_group_ids(request)
 
+    def probe_num_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int:
+        """Side-effect-free tier hit estimate for admission ordering
+        (glm53/suf): the best over the connectors that can probe."""
+        best = 0
+        for c in self._connectors:
+            probe = getattr(c, "probe_num_matched_tokens", None)
+            if probe is not None:
+                best = max(best, probe(request, num_computed_tokens))
+        return best
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",

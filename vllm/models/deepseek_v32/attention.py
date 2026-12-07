@@ -10,6 +10,11 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.kv_transfer import (
+    get_kv_transfer_group,
+    has_kv_transfer_group,
+    is_v1_kv_transfer_group,
+)
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -45,6 +50,112 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
+
+
+def _wait_kv_layer_load(layer_name: str) -> None:
+    """glm53/d8fix: the KV connector's per-layer load wait for this layer.
+
+    prestore D8 copies a same-step host-tier restore layer by layer and orders
+    each layer's reads after its copy through wait_for_layer_load(), which the
+    stock attention ops call from @maybe_transfer_kv_layer. This fused GLM-5.3
+    path never goes through those ops, so without this call the forward waited
+    for the stage's first layer only and read the other restored layers
+    unordered (correct only while the copies happened to stay ahead). Called at
+    the top of the eager indexer + attention region, before this layer's
+    indexer cache and KV are read; a no-op without connector metadata (CUDA
+    graph capture, no KV transfer) and for connectors without layered loads.
+    """
+    if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
+        return
+    connector = get_kv_transfer_group()
+    if connector.has_connector_metadata():
+        connector.wait_for_layer_load(layer_name)
+
+
+def _glm53_active() -> bool:
+    if not current_platform.is_cuda():
+        return False
+    from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+    return glm53_decode_gemm.active()
+
+
+def _glm53_run(plan, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None:
+    from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+    return glm53_decode_gemm.run(plan, x, w)
+
+
+def _glm53_bmm_uk(q_nope_t: torch.Tensor, w_uk_t: torch.Tensor) -> torch.Tensor | None:
+    if not current_platform.is_cuda():
+        return None
+    from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+    return glm53_decode_gemm.bmm_uk(q_nope_t, w_uk_t)
+
+
+def _glm53_uk_qpack(attn, positions, q_nope, q_pe, index_q, index_weights, has_indexer,
+                    softmax_scale, head_scale):
+    """W_UK + FP8 query pack in one kernel (gemm4 B1), or None (stock W_UK + fused_q)."""
+    if not current_platform.is_cuda():
+        return None
+    from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+    return glm53_decode_gemm.uk_qpack(attn, positions, q_nope, q_pe, index_q, index_weights,
+                                      has_indexer, softmax_scale, head_scale)
+
+
+def _glm53_pglue_qpack(attn, positions, q_nope, q_pe, index_q, index_weights, has_indexer,
+                       softmax_scale, head_scale):
+    """pkern3 Q1: (index_q_fp8, index_weights_out, mqa_q) for prefill rows, or None (stock W_UK bmm + fused_q)."""
+    import os
+
+    raw = os.environ.get("VLLM_GLM53_PGLUE", "")
+    if not raw or raw == "0" or not current_platform.is_cuda():
+        return None
+    from vllm.models.deepseek_v32.nvidia.ops import glm53_pglue
+
+    if not glm53_pglue.on("qpack", q_nope.shape[0]):
+        return None
+    return glm53_pglue.qpack(attn, positions, q_nope, q_pe, index_q, index_weights, has_indexer,
+                             softmax_scale, head_scale)
+
+
+def _glm53_qa_push(attn, x: torch.Tensor, num_tokens: int) -> dict | None:
+    if not _glm53_active():
+        return None
+    from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+    return glm53_decode_gemm.qa_push(attn, x, num_tokens)
+
+
+def _glm53_bmm_uv(x: torch.Tensor, w_uv: torch.Tensor, out: torch.Tensor) -> bool:
+    if not current_platform.is_cuda():
+        return False
+    from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+    return glm53_decode_gemm.bmm_uv(x, w_uv, out)
+
+
+def _kproj2_hyg_begin(attn, prepare_mqa_query: bool, attn_metadata) -> object | None:
+    """kproj2 L2 hygiene for this forward (side-stream discard of dead scratch / o_proj weight prefetch), or None.
+    Pure-decode TP1 target layers with an FP8 query only (VLLM_GLM53_L2HYG, default off)."""
+    if (
+        not current_platform.is_cuda()
+        or not prepare_mqa_query
+        or not attn._fp8_query
+        or getattr(attn, "_glm53_is_mtp_layer", True)
+        or attn_metadata is None
+        or attn._use_sparse_mha(attn_metadata)
+    ):
+        return None
+    from vllm.models.deepseek_v32.nvidia.ops import glm53_l2hyg
+
+    if not glm53_l2hyg.active(attn.num_local_heads):
+        return None
+    return glm53_l2hyg.Hygiene(torch.device("cuda", torch.cuda.current_device()))
+
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
@@ -191,6 +302,15 @@ class DeepseekV32Attention(MLAAttention):
                 topk_indices_buffer,
                 prefix=f"{prefix}.indexer",
             )
+            # GLM-5.3 dattn4: target layers may split the decode indexer over TP.
+            from vllm.model_executor.layers import glm53_idxsplit, glm53_ksplit
+
+            if glm53_idxsplit.enabled() or glm53_ksplit.enabled():
+                glm53_idxsplit.register_indexer(
+                    indexer.k_cache.prefix, eligible=not is_mtp_layer
+                )
+                glm53_idxsplit.register_ab()
+                glm53_ksplit.register_ab()
 
         super().__init__(
             num_heads=num_local_heads,
@@ -217,6 +337,7 @@ class DeepseekV32Attention(MLAAttention):
         self.num_local_heads = num_local_heads
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
+        self._glm53_is_mtp_layer = is_mtp_layer
         self.topk_indices_buffer = topk_indices_buffer
 
         parallel_config = vllm_config.parallel_config
@@ -298,27 +419,74 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
+        if current_platform.is_cuda():
+            # GLM-5.3 on GB300: o_proj at TP1 gets a non-power-of-2 row stride (DRAM).
+            from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+            glm53_decode_gemm.pad_linear_weight(self.o_proj)
+            # kproj2: register the L2-hygiene lock-step feature before graph capture (no-op unless =ab)
+            from vllm.models.deepseek_v32.nvidia.ops import glm53_l2hyg
+
+            glm53_l2hyg.mode()
         # `finalize_model_weights` skips the children of a layer with a quant
         # method (here a KV-cache one, e.g. ModelOpt), so fuse the indexer here
         if self.indexer is not None:
             self.indexer.process_weights_after_loading()
+            if current_platform.is_cuda():
+                # GLM-5.3 on GB300: one GEMM for q_a/kv_a + indexer wk.
+                from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+                glm53_decode_gemm.fuse_a_projections(self)
+                glm53_decode_gemm.fuse_b_projections(self)
 
     def forward(  # type: ignore[override]
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        # GLM-5.3 MID decode: the q_a GEMM's epilogue writes the all-gathered
+        # rows into the Lamport stage and fused_norm_rope polls it; None = stock below.
+        lam = None
+        if self.sequence_parallel_moe or hidden_states.shape[0] < positions.shape[0]:
+            lam = _glm53_qa_push(self, hidden_states, positions.shape[0])
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
-        qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-        if self.indexer is not None and not self.skip_topk:
-            kw = self.indexer.wk_weights_proj(hidden_states)[0]
+        fused_a = getattr(self, "glm53_a_fused", None)
+        fused_out = None
+        if lam is not None:
+            # [num_tokens, N] view of stage 0: shapes only (the kernel picks the stage).
+            n_a = lam["n_a"]
+            qkv_lora = lam["view"][:, :n_a]
+            kw = lam["view"][:, n_a:] if lam["view"].shape[1] > n_a else None
+        elif (
+            fused_a is not None
+            and self.indexer is not None
+            and not self.skip_topk
+            and _glm53_active()
+        ):
+            # One GEMM over the concatenated [q_a/kv_a; indexer wk] rows.
+            fused_w, fused_plan, n_a = fused_a
+            fused_out = _glm53_run(fused_plan, hidden_states, fused_w)
+            if fused_out is None:
+                fused_out = torch.nn.functional.linear(hidden_states, fused_w)
+            qkv_lora, kw = fused_out[:, :n_a], fused_out[:, n_a:]
         else:
-            kw = None
+            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            if self.indexer is not None and not self.skip_topk:
+                kw = self.indexer.wk_weights_proj(hidden_states)[0]
+            else:
+                kw = None
 
         # SP-MoE also shards one-token batches, whose row counts are equal.
-        if self.sequence_parallel_moe or hidden_states.shape[0] < positions.shape[0]:
+        if lam is not None:
+            pass
+        elif self.sequence_parallel_moe or hidden_states.shape[0] < positions.shape[0]:
             # Gather the smaller replicated projections, keeping TP weights intact.
-            projected = qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
+            if fused_out is not None:
+                projected = fused_out
+            else:
+                projected = (
+                    qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
+                )
             projected = sp_all_gather(projected.contiguous())[: positions.shape[0]]
             if kw is None:
                 qkv_lora = projected
@@ -334,6 +502,12 @@ class DeepseekV32Attention(MLAAttention):
             assert self.indexer is not None
             index_k = kw[:, : self.indexer.head_dim]
             index_weights = kw[:, self.indexer.head_dim :]
+            if lam is not None:
+                # fused_norm_rope copies the indexer weights out of the Lamport stage.
+                index_weights = torch.empty(
+                    index_weights.shape, dtype=index_weights.dtype, device=index_weights.device
+                )
+                lam["iw_out"] = index_weights
         else:
             index_k = None
             index_weights = None
@@ -424,6 +598,7 @@ class DeepseekV32Attention(MLAAttention):
             kv_c_out=kv_c_out,
             k_pe_out=k_pe_out,
             index_k_out=index_k_out,
+            lamport=lam,
         )
 
         if hisparse_cache is not None and mla_slot is not None:
@@ -437,34 +612,84 @@ class DeepseekV32Attention(MLAAttention):
                 self._k_scale,
             )
 
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        if prepare_mqa_query:
-            ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
+        fused_b = getattr(self, "glm53_b_fused", None)
+        index_q_rows = None
+        # kproj2: per-forward scratch that is dead once the MLA has run (discarded from L2 when enabled)
+        self._kproj2_hyg = None
+        hyg = _kproj2_hyg_begin(self, prepare_mqa_query, layer_attn_metadata)
+        if (
+            fused_b is not None
+            and self.indexer is not None
+            and not self.skip_topk
+            and _glm53_active()
+        ):
+            # One GEMM over the concatenated [q_b; indexer wq_b] rows.
+            fused_bw, fused_bplan, n_q = fused_b
+            out_b = _glm53_run(fused_bplan, q_c, fused_bw)
+            if out_b is None:
+                out_b = torch.nn.functional.linear(q_c, fused_bw)
+            q = out_b[:, :n_q].view(-1, self.num_local_heads, self.qk_head_dim)
+            index_q_rows = out_b[:, n_q:]
+            q_store = out_b
         else:
-            ql_nope = q_nope
+            q_store = self.q_b_proj(q_c)[0]
+            q = q_store.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
         if self.indexer is not None and not self.skip_topk:
-            index_q = self.indexer.wq_b(q_c)[0]
+            index_q = (
+                index_q_rows
+                if index_q_rows is not None
+                else self.indexer.wq_b(q_c)[0]
+            )
             index_q = index_q.view(-1, self.indexer.n_head, self.indexer.head_dim)
         else:
             index_q = None
 
-        index_q_fp8, index_weights_out, mqa_q = fused_q(
-            positions,
-            q_pe,
-            self.rotary_emb.cos_sin_cache,
-            index_q,
-            self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
-            ql_nope,
-            self._q_scale,
-            index_weights,
-            indexer_softmax_scale,
-            indexer_n_head_scale,
-            has_indexer=has_indexer,
-            index_rope_interleave=self._index_rope_interleave,
-            quantize_mqa=self._fp8_query and prepare_mqa_query,
+        # GLM-5.3 MID decode: W_UK and the FP8 query pack in one kernel (bit-identical).
+        # uk_qpack sets _glm53_fmha_pdl = False when the fmha must launch without PDL.
+        self._glm53_fmha_pdl = None
+        packed = (
+            _glm53_uk_qpack(self, positions, q_nope, q_pe, index_q, index_weights,
+                            has_indexer, indexer_softmax_scale, indexer_n_head_scale)
+            if prepare_mqa_query and self._fp8_query
+            else None
         )
+        if packed is None and prepare_mqa_query and self._fp8_query:
+            # pkern3 Q1 (VLLM_GLM53_PGLUE qpack, prefill rows): W_UK GEMM with the FP8 pack in its epilogue + the
+            # RoPE / indexer pack; bit-identical to bmm + fused_q (None = stock below).
+            packed = _glm53_pglue_qpack(self, positions, q_nope, q_pe, index_q, index_weights, has_indexer,
+                                        indexer_softmax_scale, indexer_n_head_scale)
+        if packed is not None:
+            index_q_fp8, index_weights_out, mqa_q = packed
+            ql_nope = q_nope  # unused on the FP8-query path
+        else:
+            if prepare_mqa_query:
+                ql_nope_t = _glm53_bmm_uk(q_nope.transpose(0, 1), self.W_UK_T)
+                if ql_nope_t is None:
+                    ql_nope_t = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T)
+                ql_nope = ql_nope_t.transpose(0, 1)
+            else:
+                ql_nope = q_nope
+
+            index_q_fp8, index_weights_out, mqa_q = fused_q(
+                positions,
+                q_pe,
+                self.rotary_emb.cos_sin_cache,
+                index_q,
+                self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
+                ql_nope,
+                self._q_scale,
+                index_weights,
+                indexer_softmax_scale,
+                indexer_n_head_scale,
+                has_indexer=has_indexer,
+                index_rope_interleave=self._index_rope_interleave,
+                quantize_mqa=self._fp8_query and prepare_mqa_query,
+            )
+            if hyg is not None and ql_nope is not q_nope and mqa_q.dtype != q_pe.dtype:
+                # all dead once the MLA has read the FP8 query (decode, FP8 query path)
+                self._kproj2_hyg = (hyg, [q_store, ql_nope, mqa_q, index_q_fp8, index_weights_out])
 
         self._sparse_indexer_and_attn(
             positions,
@@ -480,7 +705,23 @@ class DeepseekV32Attention(MLAAttention):
             mqa_q,
             output,
         )
-        return self.o_proj(output)[0]
+        # kproj2: the side-stream hygiene work is joined right after o_proj (o_proj never waits on it)
+        hyg_state, self._kproj2_hyg = self._kproj2_hyg, None
+        # o_proj stores its rows into the RS stage (the decoder layer set the context).
+        rs_ctx = getattr(self, "_kattn_rs_ctx", None)
+        self._kattn_rs_pushed = False
+        if rs_ctx is not None and _glm53_active():
+            from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+            if glm53_decode_gemm.oproj_push(self, output, rs_ctx):
+                self._kattn_rs_pushed = True
+                if hyg_state is not None:
+                    hyg_state[0].join()
+                return rs_ctx["dummy"]
+        out = self.o_proj(output)[0]
+        if hyg_state is not None:
+            hyg_state[0].join()
+        return out
 
     @eager_break_during_capture
     def _sparse_indexer_and_attn(
@@ -498,6 +739,9 @@ class DeepseekV32Attention(MLAAttention):
         mqa_q: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
+        # glm53/d8fix: order this layer's reads after its restore copy (see
+        # _wait_kv_layer_load); inside the eager region, so it also runs on replay.
+        _wait_kv_layer_load(self.layer_name)
         if self.indexer is not None and not self.skip_topk:
             assert index_q_fp8 is not None
             assert index_weights_out is not None
@@ -616,6 +860,18 @@ class DeepseekV32Attention(MLAAttention):
                 mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
             assert self.dcp_manager.query_gather is not None
             mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
+        hyg_state = getattr(self, "_kproj2_hyg", None)
+        if hyg_state is not None and (shardq is not None or self.impl.dcp_world_size > 1 or self.use_pcp):
+            hyg_state = self._kproj2_hyg = None
+        if hyg_state is not None:
+            from vllm.models.deepseek_v32.nvidia.ops import glm53_l2hyg
+
+            if glm53_l2hyg.pf_frac() > 0:
+                # o_proj weights into L2 while the MLA runs (paced: kmla's gathers are DRAM-latency bound)
+                n_pf = hyg_state[0].prefetch_rows(self.o_proj.weight, glm53_l2hyg.pf_frac(),
+                                                  glm53_l2hyg.pf_ctas())
+                glm53_l2hyg.note("pf", "GLM-5.3 kproj2 L2 hygiene: o_proj weight prefetch %.1f MB per layer "
+                                       "during the MLA (%d CTAs)", n_pf / 1e6, glm53_l2hyg.pf_ctas())
         if shardq is not None:
             decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
             decode_out = None
@@ -628,6 +884,14 @@ class DeepseekV32Attention(MLAAttention):
         attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
             mqa_q_arg, kv_cache, mqa_metadata, self
         )
+        if hyg_state is not None:
+            from vllm.model_executor.layers import glm53_kmla
+            from vllm.models.deepseek_v32.nvidia.ops import glm53_l2hyg
+
+            # dead after the MLA: q_b output, ql_nope, the FP8 query (+ indexer query), kmla's split workspace
+            n_d = hyg_state[0].discard(hyg_state[1] + [glm53_kmla.last_workspace()], ctas=glm53_l2hyg.disc_ctas())
+            glm53_l2hyg.note("disc1", "GLM-5.3 kproj2 L2 hygiene: %.1f MB of dead attention scratch discarded "
+                                      "after the MLA (%d rows)", n_d / 1e6, attn_out.shape[0])
         if shardq is not None:
             attn_out = unshard_out(attn_out, shardq, decode_out)
 
@@ -684,6 +948,13 @@ class DeepseekV32Attention(MLAAttention):
             .view(num_actual, self.num_local_heads, self.v_head_dim)
             .transpose(0, 1)
         )
-        torch.bmm(x, self.W_UV, out=out)
+        if not _glm53_bmm_uv(x, self.W_UV, out):
+            torch.bmm(x, self.W_UV, out=out)
+        if hyg_state is not None:
+            from vllm.models.deepseek_v32.nvidia.ops import glm53_l2hyg
+
+            # the MLA output is dead once W_UV has read it; keep it referenced until the join after o_proj
+            hyg_state[0].discard([attn_out], ctas=glm53_l2hyg.disc_ctas())
+            hyg_state[1].append(attn_out)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()

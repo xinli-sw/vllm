@@ -8,9 +8,11 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.model_executor.layers.dp_vocab_parallel_head import dvp_rows
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode import c1fuse
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
@@ -54,6 +56,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        if hasattr(self.model, "c1v_last_token_indices"):
+            # GLM-5.3 c1v S3: the draft prefill's accepted row (a persistent buffer, read inside its FULL graph).
+            self.model.c1v_last_token_indices = self.last_token_indices
+            # S3 dglue: the stage writes the draft tokens and reads max_model_len inside its draft graphs.
+            self.model.c1v_draft_tokens = self.draft_tokens
+            self.model.c1v_max_model_len = self.max_model_len_gpu
         if not self.supports_mm_inputs:
             return
 
@@ -131,6 +139,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_speculative_steps
+        self._select_ab_graphs()
         num_tokens = input_batch.num_tokens
         num_tokens_padded = input_batch.num_tokens_after_padding
         max_query_len = input_batch.num_scheduled_tokens.max()
@@ -152,26 +161,31 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         else:
             hidden_states = last_hidden_states
-        self._copy_request_inputs(
-            num_reqs,
-            input_batch.idx_mapping,
-            temperature,
-            seeds,
-            dummy_run=dummy_run,
-        )
+        # GLM-5.3 c1fuse: the one-request verify kernel already did this batch's prep (request inputs,
+        # prepare_prefill_inputs, the hidden-state copy) bit for bit.
+        c1f_prepped = getattr(self, "c1fuse_prepped", None) is input_batch
+        self.c1fuse_prepped = None
+        if not c1f_prepped:
+            self._copy_request_inputs(
+                num_reqs,
+                input_batch.idx_mapping,
+                temperature,
+                seeds,
+                dummy_run=dummy_run,
+            )
 
-        # Get the input ids and last token indices for the speculator.
-        prepare_prefill_inputs(
-            self.last_token_indices,
-            self.current_draft_step,
-            self.input_buffers,
-            input_batch,
-            num_sampled,
-            num_rejected,
-            last_sampled,
-            next_prefill_tokens,
-            self.max_num_reqs,
-        )
+            # Get the input ids and last token indices for the speculator.
+            prepare_prefill_inputs(
+                self.last_token_indices,
+                self.current_draft_step,
+                self.input_buffers,
+                input_batch,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                self.max_num_reqs,
+            )
 
         if self.pcp_manager is not None:
             self.pcp_manager.prepare_draft_prefill(
@@ -181,7 +195,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill is not None:
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
-        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+        if not c1f_prepped:
+            self.hidden_states[:num_tokens_padded].copy_(hidden_states)
 
         # When all requests are decoding (no true prefills), each has
         # num_speculative_steps + 1 tokens, enabling FULL graph replay.
@@ -193,6 +208,21 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len,
             input_batch.decode_graph_eligible,
         )
+        if dummy_run and dp_sync_state is not None:
+            # A dummy batch spreads the target's padded token count over the
+            # dummy requests (InputBatch.make_dummy), so its query lengths can
+            # be uneven (e.g. max_num_seqs=12 padded to the 16-token graph:
+            # 12 requests with 1-2 tokens) although the target dispatched the
+            # unpadded batch as uniform. The reused DP agreement decides the
+            # dispatch either way; take its count instead of tripping the
+            # same-batch assert at warmup.
+            uniform_token_count = dp_sync_state.uniform_token_count
+        # GLM-5.3 c1v S3: its draft-step graph must replay with its draft-prefill graph; a propose with fewer draft
+        # steps than configured (K=0 in a step whose drafts no request can use) runs its draft prefill eagerly.
+        lockstep = getattr(self.model, "c1v_lockstep_propose", None)
+        s3_partial = lockstep is not None and lockstep(
+            num_speculative_tokens, self.num_speculative_steps
+        )
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,
             num_reqs,
@@ -203,7 +233,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len=(
                 int(max_query_len) if input_batch.decode_graph_eligible else None
             ),
-            need_eager=is_profile,
+            need_eager=is_profile or s3_partial,
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
         )
@@ -212,6 +242,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill_batch_sync is not None
             else None
         )
+        if not (
+            prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
+            and prefill_batch_desc.num_tokens == num_speculative_tokens + 1
+        ):
+            # GLM-5.3 c1fuse C: a stock draft prefill reads the target metadata the c1v step skipped: build it now.
+            c1fuse.meta_flush()
 
         self._prepare_eplb_forward(num_tokens)
 
@@ -226,6 +262,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
 
         self.on_prefill_begin(num_reqs)
+        # GLM-5.3 c1v S3 dglue: a draft-prefill graph in which the draft stage owns the bookkeeping leaves nothing
+        # for the stock work between the two draft graphs when the draft steps replay theirs.
+        owns_runtime = getattr(self.model, "c1v_owns_runtime", None)
+        self._c1v_owns_rt = owns_runtime is not None and owns_runtime(prefill_batch_desc)
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
             assert self.prefill_cudagraph_manager is not None
@@ -244,7 +284,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 mm_inputs=mm_inputs,
                 skip_sample=num_speculative_tokens == 0,
             )
-        self.on_prefill_end(num_reqs)
+        if not self._c1v_owns_rt:
+            self.on_prefill_end(num_reqs)
 
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
@@ -256,6 +297,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
             )
 
+        # GLM-5.3 c1v S3: its draft-step kernels read the selection its draft-prefill kernels published in the same
+        # propose, so its FULL draft-step graph may replay only after its FULL draft-prefill graph did; otherwise
+        # (e.g. the propose after a prompt prefill) the draft steps run eagerly (stock).
+        decode_graph_ok = getattr(self.model, "c1v_decode_graph_ok", None)
+        force_eager = decode_graph_ok is not None and not decode_graph_ok(prefill_batch_desc)
         self._run_multi_step_decode(
             input_batch,
             num_rejected,
@@ -263,7 +309,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             dummy_run and skip_attn_for_dummy_run,
             dp_sync_state,
             input_batch.seq_lens_cpu_upper_bound,
-            is_profile,
+            is_profile or force_eager,
             num_speculative_tokens,
         )
 
@@ -348,11 +394,33 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         skip_sample: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
-        positions = self.input_buffers.positions[last_token_indices]
-        # The output hidden state at position P (= positions) and the token id
-        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
-        # position before the sampled token, so the net adjustment is +1.
-        sample_src_positions = positions + 1
+        owns = getattr(self.model, "c1v_owns", None)
+        if owns is not None and owns(num_tokens, cudagraph_runtime_mode):
+            # GLM-5.3 c1v S3 dglue: the draft stage's kernels write draft token 0 into draft_tokens and the draft
+            # steps' inputs inside this FULL graph; the stock gathers, sampling and epilogue below have no reader.
+            self._run_model(
+                num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                mm_inputs=mm_inputs,
+            )
+            return
+        from vllm.v1.worker.gpu.spec_decode import kdraft_glue
+
+        # kdraft G7: the gather and the +1 below in one kernel (same values).
+        folded = kdraft_glue.gather_positions(
+            self.input_buffers.positions, last_token_indices
+        )
+        if folded is not None:
+            positions, sample_src_positions = folded
+        else:
+            positions = self.input_buffers.positions[last_token_indices]
+            # The output hidden state at position P (= positions) and the token id
+            # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
+            # position before the sampled token, so the net adjustment is +1.
+            sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
 
         last_hidden_states, hidden_states = self._run_model(
@@ -372,21 +440,48 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             return
 
         sample_hidden_states = last_hidden_states[last_token_indices]
-        self.draft_tokens[:num_reqs, 0] = self.sample_draft(
-            sample_hidden_states,
+        with dvp_rows(
+            self._dvp_draft_counts(
+                num_reqs, num_tokens_across_dp, cudagraph_runtime_mode
+            )
+        ):
+            draft0 = self.sample_draft(
+                sample_hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                self.temperature,
+                self.seeds,
+                self.current_draft_step,
+                self.draft_logits,
+            )
+        from vllm.v1.worker.gpu.spec_decode import kdraft_glue
+
+        # kdraft G3: the epilogue below (draft token, carried hidden row,
+        # positions, sampling keys) in one kernel; same bytes.
+        if not kdraft_glue.prefill_epilogue(
+            draft0,
+            self.draft_tokens,
+            num_reqs,
+            sample_hidden_states if last_hidden_states is hidden_states else None,
+            self.hidden_states,
+            positions,
+            self.input_buffers.positions,
             sample_src_positions,
-            idx_mapping,
-            self.temperature,
-            self.seeds,
-            self.current_draft_step,
-            self.draft_logits,
-        )
-        if last_hidden_states is hidden_states:
-            self.hidden_states[:num_reqs] = sample_hidden_states
-        else:
-            self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
-        self.input_buffers.positions[:num_reqs] = positions
-        self.sample_src_positions[:num_reqs] = sample_src_positions
+            self.sample_src_positions,
+        ):
+            self.draft_tokens[:num_reqs, 0] = draft0
+            if last_hidden_states is hidden_states:
+                self.hidden_states[:num_reqs] = sample_hidden_states
+            else:
+                self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
+            self.input_buffers.positions[:num_reqs] = positions
+            self.sample_src_positions[:num_reqs] = sample_src_positions
+        step_done = getattr(self.model, "c1v_step_done", None)
+        if step_done is not None:
+            step_done(0)  # GLM-5.3 c1v S3 check mode: compare the stage's draft token 0 with the one written above
+        # kdraft G1: work the MTP drafter would otherwise run eagerly after the
+        # prefill graph (top-k compaction), here inside it.
+        self.on_prefill_tail(num_reqs)
 
     def _decode(
         self,
@@ -409,19 +504,29 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
+        owns = getattr(self.model, "c1v_owns", None)
+        if owns is not None and owns(num_tokens_padded, cudagraph_runtime_mode):
+            # GLM-5.3 c1v S3 dglue: the draft stage wrote this step's draft token into draft_tokens and the next
+            # step's inputs; update_draft_inputs' other outputs have no reader in its draft-step graph.
+            return
 
         # Sample the draft tokens.
         sample_hidden_states = last_hidden_states[:num_reqs]
         sample_src_positions = self.sample_src_positions[:num_reqs]
-        draft_tokens = self.sample_draft(
-            sample_hidden_states,
-            sample_src_positions,
-            idx_mapping,
-            self.temperature,
-            self.seeds,
-            self.current_draft_step,
-            self.draft_logits,
-        )
+        with dvp_rows(
+            self._dvp_draft_counts(
+                num_reqs, num_tokens_across_dp, cudagraph_runtime_mode
+            )
+        ):
+            draft_tokens = self.sample_draft(
+                sample_hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                self.temperature,
+                self.seeds,
+                self.current_draft_step,
+                self.draft_logits,
+            )
 
         # Update the inputs for the next step.
         update_draft_inputs(
@@ -437,6 +542,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_speculative_steps,
             advance_draft_positions=self.advance_draft_positions,
         )
+        step_done = getattr(self.model, "c1v_step_done", None)
+        if step_done is not None and getattr(self.model, "c1v_draft_step", None) is not None:
+            # GLM-5.3 c1v S3 check mode: compare the stage's draft token with the one written above.
+            step_done(self.model.c1v_draft_step)
 
 
 @triton.jit
@@ -637,30 +746,36 @@ def _update_draft_inputs_kernel(
     ADVANCE_DRAFT_POSITIONS: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
+    # kdraft G4: with a 2-D grid, program (req, b) copies hidden block b only;
+    # block 0 does the scalar updates (grid (num_reqs, 1) = the stock kernel).
+    blk = tl.program_id(1)
+    nblk = tl.num_programs(1)
 
-    # Write the sampled draft token into self.draft_tokens[req_idx, step].
-    draft_token = tl.load(draft_tokens_ptr + req_idx)
     step = tl.load(current_draft_step_ptr)
-    tl.store(
-        output_draft_tokens_ptr + req_idx * output_draft_tokens_stride + step,
-        draft_token,
-    )
+    draft_token = tl.load(draft_tokens_ptr + req_idx)
+    if blk == 0:
+        # Write the sampled draft token into self.draft_tokens[req_idx, step].
+        tl.store(
+            output_draft_tokens_ptr + req_idx * output_draft_tokens_stride + step,
+            draft_token,
+        )
 
     if step >= num_speculative_steps - 1:
         # This is the final step. Skip updating draft forward inputs.
         return
 
-    # Advance the draft sampling key.
-    sample_position = tl.load(sample_src_positions_ptr + req_idx)
-    tl.store(sample_src_positions_ptr + req_idx, sample_position + 1)
+    if blk == 0:
+        # Advance the draft sampling key.
+        sample_position = tl.load(sample_src_positions_ptr + req_idx)
+        tl.store(sample_src_positions_ptr + req_idx, sample_position + 1)
 
-    # Write the sampled draft token into the input ids tensor for the next
-    # forward pass.
-    tl.store(input_ids_ptr + req_idx, draft_token)
+        # Write the sampled draft token into the input ids tensor for the next
+        # forward pass.
+        tl.store(input_ids_ptr + req_idx, draft_token)
 
     # Copy hidden states into the input hidden states tensor for the next
     # forward pass.
-    for i in range(0, hidden_size, BLOCK_SIZE):
+    for i in range(blk * BLOCK_SIZE, hidden_size, nblk * BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < hidden_size
         hidden_states = tl.load(
@@ -674,6 +789,9 @@ def _update_draft_inputs_kernel(
             hidden_states,
             mask=mask,
         )
+
+    if blk != 0:
+        return
 
     if ADVANCE_DRAFT_POSITIONS:
         # Increment position and seq_lens.
@@ -703,7 +821,12 @@ def update_draft_inputs(
     advance_draft_positions: bool = True,
 ):
     _, hidden_size = hidden_states.shape
-    _update_draft_inputs_kernel[(num_reqs,)](
+    from vllm.v1.worker.gpu.spec_decode import kdraft_glue
+
+    # kdraft G4: one program per (request, 1024-column block) of the carried
+    # hidden row instead of one per request (same bytes).
+    nblk = triton.cdiv(hidden_size, 1024) if kdraft_glue.glue2_active() else 1
+    _update_draft_inputs_kernel[(num_reqs, nblk)](
         output_draft_tokens,
         output_draft_tokens.stride(0),
         next_input_hidden_states,

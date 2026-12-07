@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import time
 from collections import Counter
 from collections.abc import Collection, Generator, Iterable, Sequence
@@ -60,6 +61,7 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     TierFilter,
     TierMatcher,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -173,6 +175,50 @@ def _create_req_context(
         load_tier_filter=load_filter,
         _scheduler=scheduler,
     )
+
+
+@dataclass(slots=True)
+class _DemoteJob:
+    """Exclusive tier: one step's GPU -> host demotion copy, owned by no request."""
+
+    keys: tuple[OffloadKey, ...]
+    req_context: ReqContext
+    pending_count: int
+    failed: bool = False
+
+
+@dataclass(slots=True)
+class _Prefetch:
+    """glm53/prestore: lent chunks of one request's hit, READ into the workers'
+    staging rows one step before the request's same-step load consumes them."""
+
+    pf_id: int
+    # Every key of the hit at prefetch time, pinned on the host until the load
+    # (which pins its own) or a release.
+    keys: tuple[OffloadKey, ...]
+    remote_keys: frozenset[OffloadKey]
+    # Staging rows it holds on every worker (one per remote chunk).
+    rows: int
+    t0: float
+    # Scheduler step that issued it; a load in a later step may consume it.
+    step: int
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() not in ("", "0", "false", "off")
+
+
+# glm53/prestore: a waiting request's prefetches are dropped after this long.
+_PRESTORE_PREFETCH_TTL_S = 20.0
+# glm53/prestore: prefetch rounds (the hit grew new lent chunks) before falling
+# back to an async load, and steps a ready prefetch may wait for the step budget.
+_PRESTORE_MAX_ROUNDS = 3
+_PRESTORE_MAX_BUDGET_DEFERS = 8
+
+# Request id of the synthetic per-step context that demotions are made under.
+_DEMOTE_REQ_ID = "__kvtier_demote__"
+# Seconds between the exclusive tier's INFO summary lines.
+_TIER_LOG_INTERVAL_S = 30.0
 
 
 class _StoreJobSink:
@@ -336,10 +382,97 @@ class OffloadingConnectorScheduler:
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
 
+        # Exclusive tier (kv_connector_extra_config "exclusive": true): chunks
+        # enter the host tier when the GPU prefix cache evicts their block
+        # (demotion), not when they are computed, and a chunk promoted back to
+        # the GPU goes cold on the host. See ExclusiveCPUOffloadingManager.
+        self._exclusive = bool(spec.extra_config.get("exclusive", False))
+        # (block_id, block hash with group id) evicted by the GPU block pool's
+        # allocator since the last build_connector_meta, in eviction order.
+        self._evicted_blocks: list[tuple[int, bytes]] = []
+        # The same evictions as keys: blocks this step's allocations took from
+        # the GPU prefix cache. Their demotion is built at the end of the step
+        # (build_connector_meta), so until then they are on neither tier: a
+        # lookup later in the same step defers on them (as on a pending store)
+        # instead of ending its prefix there and recomputing the rest.
+        self._evicted_keys: set[OffloadKey] = set()
+        self._demote_jobs: dict[int, _DemoteJob] = {}
+        self._offloaded_group_ids = frozenset(
+            group.group_idx for group in self.config.kv_group_configs
+        )
+        self._tier_stats = Counter()
+        self._tier_log_time = time.monotonic()
+        # Exclusive-tier lookup debug (VLLM_KVTIER_LOOKUP_LOG=<path prefix>).
+        self._gpu_pool: Any = None
+        self._lookup_debug: Any = None
+        if self._exclusive and os.environ.get("VLLM_KVTIER_LOOKUP_LOG"):
+            from vllm.distributed.kv_transfer.kv_connector.v1.offloading.lookup_debug import (  # noqa: E501
+                LookupDebug,
+            )
+
+            self._lookup_debug = LookupDebug(
+                os.environ["VLLM_KVTIER_LOOKUP_LOG"],
+                int(os.environ.get("VLLM_KVTIER_LOOKUP_HIST", "3000000")),
+            )
+            logger.info(
+                "KV offloading: exclusive-tier lookup debug log %s",
+                self._lookup_debug.path,
+            )
+        if self._exclusive:
+            if self.config.blocks_per_chunk != 1:
+                raise ValueError("exclusive KV offloading needs blocks_per_chunk 1")
+            for group in self.config.kv_group_configs:
+                if (
+                    group.tokens_per_block != self.config.tokens_per_hash
+                    or group.sliding_window_size_in_chunks is not None
+                    or group.requires_cow_source
+                ):
+                    raise ValueError(
+                        "exclusive KV offloading supports full-attention groups "
+                        "whose block size equals the hash block size"
+                    )
+            if not hasattr(self.manager, "demote"):
+                raise ValueError("exclusive KV offloading needs a demote() manager")
+            logger.info(
+                "KV offloading: exclusive host tier (demote on GPU eviction, "
+                "promoted chunks go cold)"
+            )
+
+        # glm53/kvevict: segmented host tier (VLLM_GLM53_EVICT=slru). Each GPU
+        # block carries the class of the request that last released it: a
+        # request whose prefix hit (GPU + host) covered at least
+        # VLLM_GLM53_EVICT_HIT_FRAC of its prompt continues a cached context and
+        # its blocks are demoted into the protected segment; the blocks of any
+        # other request enter probation. The GPU prefix cache stays LRU.
+        self._evict_tags = self._exclusive and (
+            getattr(spec, "eviction_policy", "lru") == "slru"
+        )
+        self._evict_hit_frac = float(
+            os.environ.get("VLLM_GLM53_EVICT_HIT_FRAC", "0.5") or 0.5
+        )
+        # Keys of GPU-cached blocks last released by a continuing request.
+        self._prot_keys: set[OffloadKey] = set()
+        # This step's allocator evictions that were tagged protected.
+        self._evicted_prot_keys: set[OffloadKey] = set()
+        self._evict_stats: Counter = Counter()
+        if self._evict_tags:
+            policy = getattr(self.manager, "_policy", None)
+            logger.info(
+                "KV offloading: SLRU host tier (glm53/kvevict): protected "
+                "fraction %.2f of %d chunks; continuing request = prefix hit "
+                ">= %.2f of the prompt",
+                getattr(policy, "protected_fraction", float("nan")),
+                getattr(policy, "cache_capacity", -1),
+                self._evict_hit_frac,
+            )
+
+        self._init_prestore(spec)
+
         handler_classes: list[type[StoreTriggerHandler]] = []
         if self.config.supports_handoff:
             handler_classes.append(OnHandoffStoreHandler)
-        handler_classes.append(OnComputeStoreHandler)
+        if not self._exclusive:
+            handler_classes.append(OnComputeStoreHandler)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
@@ -440,6 +573,311 @@ class OffloadingConnectorScheduler:
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
 
+    # ------------------------------------------------------------------
+    # Exclusive tier: demotion of GPU prefix-cache evictions
+    # ------------------------------------------------------------------
+
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        """Record the cached blocks the GPU allocator evicts (exclusive tier).
+
+        Only evictions made by get_new_blocks() are demoted: blocks dropped by
+        a cache reset or by evict_blocks() (e.g. after a failed load, whose
+        content is invalid) are not.
+        """
+        if not self._exclusive:
+            return
+        pool = gpu_block_pool
+        self._gpu_pool = pool
+        if getattr(pool, "_kvtier_recording", False):
+            return
+        evicted = self._evicted_blocks
+        evicted_keys = self._evicted_keys
+        # glm53/kvevict: the class tag leaves the GPU with the block.
+        evict_tags = self._evict_tags
+        prot_keys = self._prot_keys
+        evicted_prot_keys = self._evicted_prot_keys
+        in_alloc = [False]
+        orig_get_new_blocks = pool.get_new_blocks
+        orig_maybe_evict = pool._maybe_evict_cached_block
+
+        def get_new_blocks(num_blocks: int):
+            in_alloc[0] = True
+            try:
+                return orig_get_new_blocks(num_blocks)
+            finally:
+                in_alloc[0] = False
+
+        def maybe_evict_cached_block(block) -> bool:
+            block_hash = block.block_hash
+            if block_hash is not None and not block.is_null:
+                if in_alloc[0]:
+                    evicted.append((block.block_id, block_hash))
+                    key = OffloadKey(block_hash)
+                    evicted_keys.add(key)
+                    if evict_tags and key in prot_keys:
+                        prot_keys.discard(key)
+                        evicted_prot_keys.add(key)
+                elif evict_tags:
+                    prot_keys.discard(OffloadKey(block_hash))
+            return orig_maybe_evict(block)
+
+        pool.get_new_blocks = get_new_blocks
+        pool._maybe_evict_cached_block = maybe_evict_cached_block
+        pool._kvtier_recording = True
+        if self._lookup_debug is not None:
+            self._debug_wrap_gpu_pool(pool, in_alloc)
+
+    def _debug_wrap_gpu_pool(self, pool: Any, in_alloc: list[bool]) -> None:
+        """Lookup debug: note every GPU prefix-cache hash insert and removal."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+            lookup_debug as ld,
+        )
+
+        dbg = self._lookup_debug
+        orig_remove = pool._remove_cached_block_hashes
+        orig_insert = pool._insert_block_hash
+
+        def remove_hashes(block):
+            removed = orig_remove(block)
+            if removed:
+                dbg.note(
+                    removed,
+                    ld.GREM_ALLOC if in_alloc[0] else ld.GREM_OTHER,
+                    time.time(),
+                )
+            return removed
+
+        def insert_hash(block_hash, block, num_tokens):
+            orig_insert(block_hash, block, num_tokens)
+            dbg.note((block_hash,), ld.GINS, time.time())
+
+        pool._remove_cached_block_hashes = remove_hashes
+        pool._insert_block_hash = insert_hash
+
+    def _build_demote_jobs(self, store_jobs: dict[int, TransferJob]) -> set[int]:
+        """Turn this step's GPU evictions into one demotion store job."""
+        evicted, self._evicted_blocks[:] = list(self._evicted_blocks), []
+        self._evicted_keys.clear()
+        protected_keys: set[OffloadKey] | None = None
+        if self._evict_tags:
+            protected_keys = set(self._evicted_prot_keys)
+            self._evicted_prot_keys.clear()
+        if not evicted:
+            return set()
+        # Keys in eviction order, grouped by offloaded group in config order.
+        block_by_key: dict[OffloadKey, int] = {}
+        for block_id, block_hash in evicted:
+            key = OffloadKey(block_hash)
+            if get_offload_group_idx(key) in self._offloaded_group_ids:
+                block_by_key.setdefault(key, block_id)
+        if not block_by_key:
+            return set()
+        group_order = {
+            group.group_idx: config_idx
+            for config_idx, group in enumerate(self.config.kv_group_configs)
+        }
+        keys = sorted(
+            block_by_key, key=lambda k: group_order[get_offload_group_idx(k)]
+        )
+        self._tier_stats["evicted"] += len(keys)
+        req_context = ReqContext(req_id=_DEMOTE_REQ_ID)
+        if protected_keys is not None:
+            self._evict_stats["demote_prot"] += sum(
+                1 for key in keys if key in protected_keys
+            )
+            self._evict_stats["demote_prob"] += sum(
+                1 for key in keys if key not in protected_keys
+            )
+            output = self.manager.demote(  # type: ignore[attr-defined]
+                keys, req_context, protected_keys=protected_keys
+            )
+        else:
+            output = self.manager.demote(keys, req_context)  # type: ignore[attr-defined]
+        if self._lookup_debug is not None:
+            self._debug_note_demotion(keys, output)
+        if output is None:
+            self._connector_stats.increase_counter(
+                _ConnectorMetricName.ALLOCATION_FAILURE
+            )
+            return set()
+        if not output.keys_to_store:
+            return set()
+        num_groups = len(self.config.kv_group_configs)
+        group_sizes = [0] * num_groups
+        src_block_ids: list[int] = []
+        for key in output.keys_to_store:
+            group_sizes[group_order[get_offload_group_idx(key)]] += 1
+            src_block_ids.append(block_by_key[key])
+        job_id = self._generate_job_id()
+        store_jobs[job_id] = TransferJob(
+            req_id=_DEMOTE_REQ_ID,
+            src_spec=GPULoadStoreSpec(
+                src_block_ids,
+                group_sizes=group_sizes,
+                block_indices=[0] * num_groups,
+            ),
+            dst_spec=output.store_spec,
+        )
+        self._demote_jobs[job_id] = _DemoteJob(
+            keys=tuple(output.keys_to_store),
+            req_context=req_context,
+            pending_count=self.config.num_workers,
+        )
+        self._tier_stats["demoted"] += len(output.keys_to_store)
+        return {job_id}
+
+    def _complete_demote_job(
+        self, job_id: int, job: _DemoteJob, count: int, failed: bool
+    ) -> None:
+        job.failed |= failed
+        job.pending_count -= count
+        if job.pending_count > 0:
+            return
+        del self._demote_jobs[job_id]
+        if job.failed and self._lookup_debug is not None:
+            from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+                lookup_debug,
+            )
+
+            self._lookup_debug.note(job.keys, lookup_debug.DROP, time.time())
+        if job.failed:
+            logger.warning(
+                "KV offload demotion job %d failed; dropping %d chunk(s)",
+                job_id,
+                len(job.keys),
+            )
+        self.manager.complete_store(
+            job.keys,
+            job.req_context,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=not job.failed,
+        )
+
+    def _maybe_log_tier(self) -> None:
+        now = time.monotonic()
+        if now - self._tier_log_time < _TIER_LOG_INTERVAL_S:
+            return
+        interval = now - self._tier_log_time
+        self._tier_log_time = now
+        take = getattr(self.manager, "take_tier_counters", None)
+        demoted, demote_hits, dropped, promoted = take() if take else (0, 0, 0, 0)
+        stats, self._tier_stats = self._tier_stats, Counter()
+        logger.info(
+            "KV offload exclusive tier (%.0f s): GPU evicted %d blocks, demoted "
+            "%d (copied), %d already on host, %d dropped; promoted %d; "
+            "lookups deferred on %d chunks in transit to the host",
+            interval,
+            stats["evicted"],
+            demoted,
+            demote_hits,
+            dropped,
+            promoted,
+            stats["deferred_in_transit"],
+        )
+        if self._evict_tags:
+            take_pc = getattr(self.manager, "take_policy_counters", None)
+            pc = take_pc() if take_pc is not None else None
+            es, self._evict_stats = self._evict_stats, Counter()
+            if pc is not None:
+                logger.info(
+                    "KV offload SLRU (%.0f s): requests continuing %d / new %d; "
+                    "demoted protected %d / probation %d; entered protected %d, "
+                    "probation %d, overflow %d; evicted cold %d, probation %d, "
+                    "protected %d; protected %d of %d resident chunks; GPU tags %d",
+                    interval,
+                    es["req_prot"],
+                    es["req_prob"],
+                    es["demote_prot"],
+                    es["demote_prob"],
+                    pc["in_prot"],
+                    pc["in_prob"],
+                    pc["overflow"],
+                    pc["ev_cold"],
+                    pc["ev_prob"],
+                    pc["ev_prot"],
+                    pc["protected"],
+                    pc["resident"],
+                    len(self._prot_keys),
+                )
+        if self._lookup_debug is not None:
+            logger.info(
+                "KV offload lookup debug (%.0f s): %s",
+                interval,
+                self._lookup_debug.take_summary(),
+            )
+
+    def _debug_note_demotion(
+        self, keys: list[OffloadKey], output: PrepareStoreOutput | None
+    ) -> None:
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+            lookup_debug as ld,
+        )
+
+        dbg = self._lookup_debug
+        policy = getattr(self.manager, "_policy", None)
+        if policy is None:
+            return
+        now = time.time()
+        dbg.note(keys, ld.GEV, now)
+        if output is None:
+            dbg.note([k for k in keys if policy.get(k) is None], ld.DROP, now)
+            return
+        stored = set(output.keys_to_store)
+        dbg.note(output.keys_to_store, ld.DEM, now)
+        dbg.note(
+            [k for k in keys if k not in stored and policy.get(k) is not None],
+            ld.TOUCH,
+            now,
+        )
+        dbg.note(output.evicted_keys, ld.HEV, now)
+        dbg.note(
+            [k for k in output.keys_to_retry if policy.get(k) is None], ld.DROP, now
+        )
+
+    def _debug_lookup(
+        self,
+        request: Request,
+        req_status: RequestOffloadState,
+        num_computed_tokens: int,
+        num_hit_tokens: int,
+        lookup_s: float,
+    ) -> None:
+        if not self._full_attention_groups:
+            return
+        config_group_idx = self._full_attention_groups[0]
+        group_config = self.config.kv_group_configs[config_group_idx]
+        keys = req_status.group_states[config_group_idx].offload_keys
+        policy = getattr(self.manager, "_policy", None)
+        pool = self._gpu_pool
+        cached = pool.cached_block_hash_to_block if pool is not None else None
+
+        def on_gpu(key: OffloadKey) -> bool:
+            return cached is not None and cached.get_one_block(key) is not None
+
+        def host_state(key: OffloadKey) -> int:
+            chunk = policy.get(key) if policy is not None else None
+            if chunk is None:
+                return 0
+            return 2 if chunk.is_ready else 1
+
+        self._lookup_debug.lookup(
+            request.request_id,
+            request.num_tokens,
+            keys,
+            group_config.tokens_per_chunk,
+            num_computed_tokens,
+            num_hit_tokens,
+            on_gpu,
+            host_state,
+            {
+                "pre": request.num_preemptions,
+                "suf_ext": getattr(request, "suf_ext", None),
+                "suf_est": getattr(request, "suf_est", None),
+                "lf": int(req_status.load_failed),
+                "dl": round(lookup_s, 4),
+            },
+        )
+
     def _maximal_prefix_lookup(
         self,
         keys: Iterable[OffloadKey],
@@ -469,7 +907,19 @@ class OffloadingConnectorScheduler:
                     # async lookups (until a miss is detected).
                     defer_lookup = True
                 case LookupResult.MISS:
-                    break
+                    if key not in self._evicted_keys:
+                        break
+                    # Exclusive tier: evicted from the GPU earlier in this
+                    # step, demoted at its end. Pending, like a store in flight.
+                    self._events_tracker.record_lookup(
+                        req,
+                        group_config,
+                        start_chunk_idx + local_idx,
+                        key,
+                    )
+                    hit_count += 1
+                    defer_lookup = True
+                    self._tier_stats["deferred_in_transit"] += 1
         return hit_count if not defer_lookup else None
 
     def _sliding_window_lookup(
@@ -911,6 +1361,58 @@ class OffloadingConnectorScheduler:
             req_context, request, self.config.kv_group_configs
         )
 
+    def probe_num_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> int:
+        """Tokens past `num_computed_tokens` that this tier holds for `request`,
+        probed without side effects: no LRU touch, no lookup events, no load
+        reservation and no request state change. An admission-ordering estimate
+        only (glm53/suf); the scheduler still calls get_num_new_matched_tokens
+        when it admits the request.
+
+        Counts consecutive chunks of every full-attention group (the minimum
+        over groups). Returns 0 unless the manager's lookup is a pure in-memory
+        probe (the CPU managers), since other backends may start async lookups.
+        """
+        from vllm.v1.kv_offload.base import make_offload_key
+        from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+
+        if (
+            not self._offloading_enabled
+            or not self.access_mode.can_read
+            or request.skip_reading_external_kv
+            or not self._full_attention_groups
+            or not isinstance(self.manager, CPUOffloadingManager)
+        ):
+            return 0
+        req_status = self._req_status.get(request.request_id)
+        req_context = req_status.req_context if req_status is not None else None
+        block_hashes = request.block_hashes
+        lookup = self.manager.lookup
+        hit_end: int | None = None
+        for config_group_idx in self._full_attention_groups:
+            group_config = self.config.kv_group_configs[config_group_idx]
+            stride = group_config.hashes_per_chunk
+            tokens_per_chunk = group_config.tokens_per_chunk
+            num_chunks = len(block_hashes) // stride
+            chunk_idx = num_computed_tokens // tokens_per_chunk
+            while chunk_idx < num_chunks:
+                key = make_offload_key(
+                    block_hashes[stride * (chunk_idx + 1) - 1], group_config.group_idx
+                )
+                if (
+                    lookup(key, req_context) is LookupResult.MISS
+                    and key not in self._evicted_keys
+                ):
+                    break
+                chunk_idx += 1
+            end = chunk_idx * tokens_per_chunk
+            hit_end = end if hit_end is None else min(hit_end, end)
+        assert hit_end is not None
+        # The last prompt token is always recomputed.
+        hit_end = min(hit_end, request.num_tokens - 1)
+        return max(0, hit_end - num_computed_tokens)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -984,12 +1486,45 @@ class OffloadingConnectorScheduler:
                 if req_status.deferred_lookup_start_time is None:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
+                if self._lookup_debug is not None:
+                    deferred_since = req_status.deferred_lookup_start_time
+                    self._debug_lookup(
+                        request,
+                        req_status,
+                        num_computed_tokens,
+                        num_hit_tokens,
+                        time.monotonic() - deferred_since
+                        if deferred_since is not None
+                        else 0.0,
+                    )
                 self._maybe_observe_lookup_async_delay(req_status)
+        if (
+            self._evict_tags
+            and num_hit_tokens is not None
+            and req_status.evict_prot is None
+        ):
+            # glm53/kvevict: the request's class, decided once, at its first
+            # completed lookup (GPU hit + host hit vs its prompt).
+            num_cached = num_computed_tokens + num_hit_tokens
+            req_status.evict_prot = num_cached > 0 and (
+                num_cached >= self._evict_hit_frac * request.num_prompt_tokens
+            )
+        prestore_sync: bool | None = None
+        if self._prestore and num_hit_tokens:
+            num_hit_tokens, prestore_sync = self._prestore_decide(
+                request, req_status, num_computed_tokens, num_hit_tokens
+            )
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
-        sync_load = self._reserve_sync_load(
-            req_status, num_computed_tokens, num_hit_tokens
-        )
+        if prestore_sync is not None:
+            self._current_batch_sync_loads.discard(request.request_id)
+            if prestore_sync:
+                self._current_batch_sync_loads.add(request.request_id)
+            sync_load = prestore_sync
+        else:
+            sync_load = self._reserve_sync_load(
+                req_status, num_computed_tokens, num_hit_tokens
+            )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
 
     def _reserve_sync_load(
@@ -1016,6 +1551,317 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_load_bytes += num_bytes
         self._current_batch_sync_loads.add(req_id)
         return True
+
+    # ------------------------------------------------------------------
+    # glm53/prestore: host-tier restores load inside the step that computes
+    # their request (same-step, stream-ordered), lent chunks one step early
+    # ------------------------------------------------------------------
+    #
+    # An async load is admitted at step N, submitted after each PP stage's
+    # step-N forward, and seen done only when all stages reported it through the
+    # aggregated step output (~5-6 step times on a busy PP4 tray), after which
+    # the request still has to traverse the pipeline. A same-step load copies
+    # the request's prefix on each stage right before that stage's forward of
+    # step N (its kernels wait on the copy on the device), so the restore costs
+    # the copy time only. Lent (remote) chunks need a NIXL READ first, which no
+    # step may wait for on the forward path: their READ is issued in step N
+    # (prefetch) and the load runs in step N+1, by when every stage has had
+    # about one step time for it.
+
+    def _init_prestore(self, spec: OffloadingSpec) -> None:
+        extra = spec.extra_config
+        self._prestore = _env_flag("VLLM_PRESTORE") or bool(
+            extra.get("prestore", False)
+        )
+        self._prestore_step = 0
+        self._prefetches: dict[ReqId, list[_Prefetch]] = {}
+        self._pf_counter = 0
+        self._pf_rows_outstanding = 0
+        self._pf_budget_defers: Counter[ReqId] = Counter()
+        self._current_batch_prefetch_jobs: dict[int, list[int]] = {}
+        self._current_batch_prefetch_releases: set[int] = set()
+        self._current_batch_prestore_tokens = 0
+        self._current_batch_pf_rows = 0
+        self._prestore_stats: Counter[str] = Counter()
+        self._prestore_log_time = time.monotonic()
+        if not self._prestore:
+            return
+        from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+
+        why = None
+        if not isinstance(self.manager, CPUOffloadingManager):
+            why = "it needs the CPU offloading manager"
+        elif self.config.blocks_per_chunk != 1 or self.config.supports_partial_tail:
+            why = "it needs blocks_per_chunk 1 and no partial-tail loads"
+        elif self._sliding_window_groups:
+            why = "it supports full-attention groups only"
+        if why is not None:
+            logger.warning("prestore (same-step host-tier loads) is off: %s", why)
+            self._prestore = False
+            return
+        self._prestore_step_tokens = int(
+            os.environ.get(
+                "VLLM_PRESTORE_STEP_TOKENS", extra.get("prestore_step_tokens", 600_000)
+            )
+        )
+        # Lend: chunk ids past the local region live in lenders' memory.
+        self._num_local_chunks = int(
+            getattr(spec, "num_local_chunks", 0) or getattr(spec, "num_chunks", 0)
+        )
+        num_remote = int(getattr(spec, "num_remote_chunks", 0) or 0)
+        staging_rows = int(getattr(spec, "lend_staging_rows", 0) or 0)
+        lend_cfg = getattr(spec, "lend_staging_config", None)
+        reserve = getattr(lend_cfg, "store_reserve_rows", None)
+        if reserve is None:
+            reserve = staging_rows // 2
+        # Mirror LendStaging: loads (and prefetches) use the rows beyond the
+        # store reserve, in pieces of up to piece_rows.
+        reserve = max(0, min(reserve, staging_rows - 1))
+        load_share = max(0, staging_rows - reserve)
+        piece = max(1, min(int(getattr(lend_cfg, "piece_rows", 2048) or 2048), load_share))
+        # Staged prefetches must always leave one full load piece: a queued
+        # async lend load (a fallback) whose piece cannot start would wait for
+        # rows that only its own request's progress could free (its GPU blocks
+        # hold the prefetching request back), i.e. starve.
+        max_rows = max(0, load_share - piece)
+        default_rows = min(load_share * 3 // 4, max_rows)
+        self._prestore_lend = num_remote > 0
+        self._pf_rows_cap = min(
+            max_rows,
+            int(
+                os.environ.get(
+                    "VLLM_PRESTORE_PREFETCH_ROWS",
+                    extra.get("prestore_prefetch_rows", default_rows),
+                )
+            ),
+        )
+        logger.info(
+            "prestore: host-tier restores load in their own step (stream-ordered), "
+            "up to %d tokens per step; lent chunks %s",
+            self._prestore_step_tokens,
+            (
+                f"prefetched one step early (up to {self._pf_rows_cap} staging rows "
+                f"per worker of {staging_rows})"
+            )
+            if self._prestore_lend
+            else "none (no lend)",
+        )
+
+    @staticmethod
+    def _prestore_rec(request: Request, key: str, value: Any = None) -> None:
+        """Stamp the optional per-request record (glm53/pcap's record log)."""
+        rec = getattr(request, "_pcap_rec", None)
+        if not isinstance(rec, dict):
+            return
+        if value is None:
+            rec.setdefault(key, round(time.time(), 4))
+        else:
+            rec[key] = rec.get(key, 0) + value
+
+    def _prestore_hit_keys(
+        self,
+        req_status: RequestOffloadState,
+        num_computed_tokens: int,
+        num_hit_tokens: int,
+    ) -> list[OffloadKey]:
+        """The keys a same-step load of this hit reads (as in
+        update_state_after_alloc, for full-attention groups and one block per
+        chunk: from the computed boundary to the hit's end, every group)."""
+        end = num_computed_tokens + num_hit_tokens
+        keys: list[OffloadKey] = []
+        for group_config, group_state in zip(
+            self.config.kv_group_configs, req_status.group_states
+        ):
+            tpc = group_config.tokens_per_chunk
+            keys.extend(group_state.offload_keys[num_computed_tokens // tpc : cdiv(end, tpc)])
+        return keys
+
+    def _prestore_decide(
+        self,
+        request: Request,
+        req_status: RequestOffloadState,
+        num_computed_tokens: int,
+        num_hit_tokens: int,
+    ) -> tuple[int | None, bool]:
+        """Same-step load (True), async load (False) or deferral (None hit)."""
+        req_id = request.request_id
+        stats = self._prestore_stats
+        # A same-step load must leave a token to compute.
+        if num_computed_tokens + num_hit_tokens >= request.num_tokens:
+            tpc = self.config.kv_group_configs[0].tokens_per_chunk
+            num_hit_tokens = (request.num_tokens - 1 - num_computed_tokens) // tpc * tpc
+            if num_hit_tokens <= 0:
+                return 0, False
+        keys = self._prestore_hit_keys(req_status, num_computed_tokens, num_hit_tokens)
+        remote: list[OffloadKey] = []
+        if self._prestore_lend:
+            chunk_ids = self.manager.chunk_ids(keys)  # type: ignore[attr-defined]
+            base = self._num_local_chunks
+            remote = [k for k, c in zip(keys, chunk_ids) if c >= base]
+        prefetches = self._prefetches.get(req_id, [])
+        covered: set[OffloadKey] = set()
+        for pf in prefetches:
+            covered |= pf.remote_keys
+        missing = [k for k in remote if k not in covered]
+        fits = (
+            self._current_batch_prestore_tokens + num_hit_tokens
+            <= self._prestore_step_tokens
+        )
+        if not missing:
+            if any(pf.step >= self._prestore_step for pf in prefetches):
+                # Issued in this step (a second lookup): its READ has not run.
+                stats["defer_fresh"] += 1
+                return None, False
+            if fits:
+                self._current_batch_prestore_tokens += num_hit_tokens
+                self._pf_budget_defers.pop(req_id, None)
+                # Decisions; a request the scheduler then cannot allocate is
+                # decided again next step (loads are counted at consume).
+                stats["sync_dec"] += 1
+                self._prestore_rec(request, "sld", 1)
+                return num_hit_tokens, True
+            if prefetches:
+                # Rows already staged: wait for the step budget a few steps.
+                self._pf_budget_defers[req_id] += 1
+                if self._pf_budget_defers[req_id] <= _PRESTORE_MAX_BUDGET_DEFERS:
+                    stats["defer_budget"] += 1
+                    return None, False
+                self._prestore_release_request(req_id)
+            stats["async_budget"] += 1
+            return num_hit_tokens, False
+        # Lent chunks to READ first.
+        if (
+            len(prefetches) >= _PRESTORE_MAX_ROUNDS
+            or self._pf_rows_outstanding + len(missing) > self._pf_rows_cap
+        ):
+            self._prestore_release_request(req_id)
+            stats["async_rows" if prefetches else "async_rows0"] += 1
+            return num_hit_tokens, False
+        self._prestore_new_prefetch(request, keys, missing)
+        return None, False
+
+    def _prestore_new_prefetch(
+        self, request: Request, keys: list[OffloadKey], missing: list[OffloadKey]
+    ) -> None:
+        manager: Any = self.manager
+        manager.pin(keys)
+        pf_id = self._pf_counter
+        self._pf_counter += 1
+        remote_ids = manager.chunk_ids(missing)
+        pf = _Prefetch(
+            pf_id=pf_id,
+            keys=tuple(keys),
+            remote_keys=frozenset(missing),
+            rows=len(missing),
+            t0=time.monotonic(),
+            step=self._prestore_step,
+        )
+        self._prefetches.setdefault(request.request_id, []).append(pf)
+        self._current_batch_prefetch_jobs[pf_id] = remote_ids
+        self._pf_rows_outstanding += pf.rows
+        self._current_batch_pf_rows += pf.rows
+        self._prestore_stats["prefetches"] += 1
+        self._prestore_stats["prefetch_rows"] += pf.rows
+        self._prestore_rec(request, "pf0")
+        self._prestore_rec(request, "npf", 1)
+        self._prestore_rec(request, "pfr", pf.rows)
+
+    def _prestore_release(self, pf: _Prefetch) -> None:
+        """Unpin a prefetch's keys; the workers free its rows (next step)."""
+        self.manager.unpin(pf.keys)  # type: ignore[attr-defined]
+        self._pf_rows_outstanding -= pf.rows
+        self._current_batch_prefetch_releases.add(pf.pf_id)
+        self._prestore_stats["released"] += 1
+
+    def _prestore_release_request(self, req_id: ReqId) -> None:
+        self._pf_budget_defers.pop(req_id, None)
+        for pf in self._prefetches.pop(req_id, ()):
+            self._prestore_release(pf)
+
+    def _prestore_consume(
+        self, request: Request, keys_to_load: list[OffloadKey], sync_load: bool
+    ) -> tuple[int, ...]:
+        """A load of this request is planned: a same-step load reads its lent
+        chunks from the request's prefetches (whose pins its own replace); an
+        async load releases them."""
+        prefetches = self._prefetches.pop(request.request_id, None)
+        self._pf_budget_defers.pop(request.request_id, None)
+        if sync_load:
+            stats = self._prestore_stats
+            stats["load_pf" if prefetches else "load_local"] += 1
+            stats["load_blocks"] += len(keys_to_load)
+        if not prefetches:
+            if sync_load and self._prestore_lend:
+                base = self._num_local_chunks
+                ids = self.manager.chunk_ids(keys_to_load)  # type: ignore[attr-defined]
+                assert all(c < base for c in ids), (
+                    "prestore: a same-step load reads lent chunks it did not prefetch"
+                )
+            return ()
+        if not sync_load:
+            for pf in prefetches:
+                self._prestore_release(pf)
+            return ()
+        covered: set[OffloadKey] = set()
+        for pf in prefetches:
+            covered |= pf.remote_keys
+        base = self._num_local_chunks
+        ids = self.manager.chunk_ids(keys_to_load)  # type: ignore[attr-defined]
+        assert all(
+            c < base or k in covered for k, c in zip(keys_to_load, ids)
+        ), "prestore: a same-step load reads lent chunks it did not prefetch"
+        for pf in prefetches:
+            # The load pinned what it reads (prepare_load); the workers free the
+            # rows once its copy is done.
+            self.manager.unpin(pf.keys)  # type: ignore[attr-defined]
+            self._pf_rows_outstanding -= pf.rows
+        self._prestore_stats["consumed"] += len(prefetches)
+        return tuple(pf.pf_id for pf in prefetches)
+
+    def _prestore_expire(self) -> None:
+        """Drop prefetches of requests that waited too long since."""
+        if not self._prefetches:
+            return
+        now = time.monotonic()
+        stale = [
+            req_id
+            for req_id, prefetches in self._prefetches.items()
+            if now - prefetches[0].t0 > _PRESTORE_PREFETCH_TTL_S
+        ]
+        for req_id in stale:
+            self._prestore_stats["expired"] += 1
+            self._prestore_release_request(req_id)
+
+    def _prestore_maybe_log(self) -> None:
+        now = time.monotonic()
+        if now - self._prestore_log_time < _TIER_LOG_INTERVAL_S:
+            return
+        interval = now - self._prestore_log_time
+        self._prestore_log_time = now
+        st, self._prestore_stats = self._prestore_stats, Counter()
+        logger.info(
+            "prestore (%.0f s): same-step loads %d local + %d prefetched (%d chunks; "
+            "%d decisions); prefetches %d (%d rows), consumed %d, released %d "
+            "(expired %d); deferred %d (budget %d); async fallbacks: step budget %d, "
+            "rows %d/%d; rows held now %d of %d",
+            interval,
+            st["load_local"],
+            st["load_pf"],
+            st["load_blocks"],
+            st["sync_dec"],
+            st["prefetches"],
+            st["prefetch_rows"],
+            st["consumed"],
+            st["released"],
+            st["expired"],
+            st["prefetches"] + st["defer_fresh"] + st["defer_budget"],
+            st["defer_budget"],
+            st["async_budget"],
+            st["async_rows0"],
+            st["async_rows"],
+            self._pf_rows_outstanding,
+            getattr(self, "_pf_rows_cap", 0),
+        )
 
     def get_external_cache_hit_sources(
         self,
@@ -1094,6 +1940,11 @@ class OffloadingConnectorScheduler:
             )
 
         if num_external_tokens == 0:
+            if self._prestore and request.request_id in self._prefetches:
+                # Admitted without a tier load (its hit moved to the GPU): its
+                # prefetched rows are free again.
+                self._acquire_step()
+                self._prestore_release_request(request.request_id)
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
@@ -1197,6 +2048,9 @@ class OffloadingConnectorScheduler:
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
+        prefetch_ids: tuple[int, ...] = ()
+        if self._prestore:
+            prefetch_ids = self._prestore_consume(request, keys_to_load, sync_load)
 
         load_job_id = self._generate_job_id()
         self._current_batch_load_jobs[load_job_id] = TransferJob(
@@ -1204,6 +2058,7 @@ class OffloadingConnectorScheduler:
             src_spec=src_spec,
             dst_spec=dst_spec,
             sync=sync_load,
+            prefetch_ids=prefetch_ids,
         )
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
@@ -1420,12 +2275,35 @@ class OffloadingConnectorScheduler:
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
+        demote_jobs: set[int] = set()
+        if self._exclusive:
+            if self._offloading_enabled and self.access_mode.can_write:
+                # After every lookup/prepare_load of the step, as for stores.
+                demote_jobs = self._build_demote_jobs(store_jobs)
+            else:
+                self._evicted_blocks.clear()
+                self._evicted_keys.clear()
+                self._evicted_prot_keys.clear()
+            self._maybe_log_tier()
+        if self._prestore:
+            self._prestore_expire()
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
             offloading_enabled=self._offloading_enabled,
+            demote_jobs=demote_jobs,
+            prestore=self._prestore,
+            prefetch_jobs=self._current_batch_prefetch_jobs,
+            prefetch_releases=self._current_batch_prefetch_releases,
         )
+        if self._prestore:
+            self._current_batch_prefetch_jobs = {}
+            self._current_batch_prefetch_releases = set()
+            self._current_batch_prestore_tokens = 0
+            self._current_batch_pf_rows = 0
+            self._prestore_step += 1
+            self._prestore_maybe_log()
 
         # All prepare_store calls for finished requests have been issued.
         # Signal on_request_finished and clean up state where possible.
@@ -1465,7 +2343,7 @@ class OffloadingConnectorScheduler:
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
         """
-        if self._job_statuses or self._reset_fence:
+        if self._job_statuses or self._reset_fence or self._demote_jobs:
             return True
         with self._manager_locked():
             return self.manager.has_pending_work()
@@ -1543,6 +2421,12 @@ class OffloadingConnectorScheduler:
                     self._stale_job_threshold,
                 )
                 continue
+            demote_job = self._demote_jobs.get(job_id)
+            if demote_job is not None:
+                self._complete_demote_job(
+                    job_id, demote_job, count, job_id in meta.failed_jobs
+                )
+                continue
             job_status = self._job_statuses[job_id]
             if job_id in meta.failed_jobs:
                 job_status.failed = True
@@ -1577,6 +2461,14 @@ class OffloadingConnectorScheduler:
                     )
                     req_status.load_failed = True
                 self.manager.complete_load(job_status.keys, req_status.req_context)
+                if self._lookup_debug is not None:
+                    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (  # noqa: E501
+                        lookup_debug,
+                    )
+
+                    self._lookup_debug.note(
+                        job_status.keys, lookup_debug.PROM, time.time()
+                    )
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:
@@ -1658,10 +2550,15 @@ class OffloadingConnectorScheduler:
             return False, None
 
         self._maybe_observe_lookup_async_delay(req_status)
+        if self._prestore and request.request_id in self._prefetches:
+            with self._manager_locked():
+                self._prestore_release_request(request.request_id)
 
         # Update offload keys with final block hash so the store handlers can
         # create store jobs for the last block(s) on the next schedule step.
         req_status.update_offload_keys()
+        if self._evict_tags:
+            self._tag_request_blocks(req_status)
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.
@@ -1673,6 +2570,17 @@ class OffloadingConnectorScheduler:
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
 
         return False, None
+
+    def _tag_request_blocks(self, req_status: RequestOffloadState) -> None:
+        """glm53/kvevict: tag the request's GPU blocks with its class; the last
+        request to release a block decides the segment it is demoted into."""
+        protected = bool(req_status.evict_prot)
+        for group_state in req_status.group_states:
+            if protected:
+                self._prot_keys.update(group_state.offload_keys)
+            else:
+                self._prot_keys.difference_update(group_state.offload_keys)
+        self._evict_stats["req_prot" if protected else "req_prob"] += 1
 
     def take_events(self) -> Iterable[KVCacheEvent]:
         """Drain pending KV cache events.
@@ -1715,12 +2623,32 @@ class OffloadingConnectorScheduler:
     def _reset_cache(self) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
+        # Exclusive tier: in-flight demotions join the reset fence.
+        self._evicted_blocks.clear()
+        self._evicted_keys.clear()
+        self._evicted_prot_keys.clear()
+        self._prot_keys.clear()
+        if self._demote_jobs:
+            self._current_batch_jobs_to_flush.update(self._demote_jobs.keys())
+            self._reset_fence.update(
+                (job_id, job.pending_count) for job_id, job in self._demote_jobs.items()
+            )
+            self._reset_fence_since = time.monotonic()
+            self._demote_jobs.clear()
 
         for req_id, status in list(self._req_status.items()):
             if status.req.is_finished():
                 if not status.finished_signaled:
                     self.manager.on_request_finished(status.req_context)
                 self._remove_request(req_id)
+
+        # glm53/prestore: the reset drops every chunk (and its pins); the
+        # workers free the prefetches' staging rows.
+        for prefetches in self._prefetches.values():
+            for pf in prefetches:
+                self._current_batch_prefetch_releases.add(pf.pf_id)
+        self._prefetches.clear()
+        self._pf_rows_outstanding = 0
 
         # Reset offloading manager cache
         self.manager.reset_cache()

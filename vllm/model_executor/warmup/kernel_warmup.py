@@ -10,6 +10,7 @@ import json
 import sys
 import time
 from collections.abc import Generator
+import os
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -553,14 +554,58 @@ def _run_flashinfer_autotune_dummy_runs(
         # Round M up to match serving-time bucket selection for non-bucket M.
         # See https://github.com/flashinfer-ai/flashinfer/issues/5450
         with fi_utils.autotune(tuning_buckets=tuning_buckets, round_up=True):
-            runner._dummy_run(
-                num_tokens=num_tokens,
-                skip_eplb=True,
-                is_profile=True,
-                randomize_inputs=True,
-                **dummy_run_kwargs,
-            )
+            for arm in _autotune_arms():
+                with _forced_arm(arm):
+                    runner._dummy_run(
+                        num_tokens=num_tokens,
+                        skip_eplb=True,
+                        is_profile=True,
+                        randomize_inputs=True,
+                        **dummy_run_kwargs,
+                    )
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
+
+
+def _finalize_hook_requested() -> bool:
+    """mtail M1: the GLM-5.3 MoE finalize hook is on in any mode."""
+    try:
+        from vllm.models.deepseek_v32.nvidia.ops import moe_finalize
+    except ImportError:
+        return False
+    if moe_finalize.mode() != "0":
+        return True
+    # moex: VLLM_MOEX_TAIL arms other than stock (also its auto default) run the same
+    # do_finalize=False path.
+    try:
+        from vllm.models.deepseek_v32.nvidia.ops import moex_tail
+    except ImportError:
+        return False
+    return moex_tail.requested()
+
+
+def _autotune_arms() -> tuple[int | None, ...]:
+    """Lock-step A/B arms whose kernels must be tuned (mtail): with a feature
+    that changes the target's kernels (registered with target_graphs, e.g. the
+    finalize hook's do_finalize=False MoE path, keyed apart in FlashInfer's
+    autotuner) every arm runs the tuning dummy run, so neither arm serves an
+    untuned fallback tactic. Otherwise one run with the current arm."""
+    from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
+
+    lab = get_lockstep_ab()
+    if lab is None or not lab.enabled or not lab.target_graphs_per_arm:
+        return (None,)
+    return (0, 1)
+
+
+@contextmanager
+def _forced_arm(arm: int | None):
+    if arm is None:
+        yield
+        return
+    from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
+
+    with get_lockstep_ab().force_arm(arm):
+        yield
 
 
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
@@ -692,7 +737,14 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 # HiSparse hot-buffer attention is bounded by decode batch
                 # size, not the prefill-sized batch used for the full model.
                 autotune_hisparse_flashinfer_attention(runner)
-            if not cache_hit:
+            # mtail: a cache file written by a server without the same alternate
+            # kernel paths (the finalize hook's do_finalize=False MoE, or the
+            # other arm of a lock-step A/B) "hits" but lacks their keys, which
+            # would then run untuned fallback tactics (~+2.5 ms/step at MID).
+            # Run the tuning dummy runs anyway: cached keys are reused, only the
+            # missing ones are tuned.
+            force_tune = _autotune_arms() != (None,) or _finalize_hook_requested()
+            if not cache_hit or force_tune:
                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
                 _run_flashinfer_autotune_mm_encoder(runner)
             replayssm_autotune_warmup(runner)

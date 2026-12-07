@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import itertools
+import math
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
@@ -23,6 +24,20 @@ def _round_up(value: int, multiple: int) -> int:
 # ROCm reports a 4 KiB granularity (CUDA 2 MiB); commit in larger units to
 # keep the granule bookkeeping small.
 _MIN_GRANULARITY = 2 << 20
+
+
+# Largest driver allocation backing a KV segment that a NIC registers. Larger
+# segments commit one allocation (and one registration) per piece; this works
+# around a DMA-BUF RDMA registration issue seen with large VMM allocations.
+RDMA_MAX_CHUNK_BYTES = (4 << 30) - (2 << 20)
+
+
+def rdma_chunk_bytes(block_stride: int) -> int:
+    """Piece size for a segment above RDMA_MAX_CHUNK_BYTES: the largest multiple
+    of lcm(block_stride, 2 MiB) under the cap, so no block straddles two
+    pieces; 0 if none fits (the segment stays one allocation)."""
+    unit = math.lcm(block_stride, _MIN_GRANULARITY)
+    return RDMA_MAX_CHUNK_BYTES // unit * unit
 
 
 def granule_size(device_index: int) -> int:
@@ -62,8 +77,13 @@ class _VirtualBuffer:
         """Total physically mapped bytes (a multiple of the granularity)."""
         return len(self._mapped_granules) * self.granularity
 
-    def ensure_committed_range(self, start: int, end: int) -> None:
-        """Map physical pages so that the byte range `[start, end)` is backed."""
+    def ensure_committed_range(
+        self, start: int, end: int, piece: int = 0, anchor: int = 0
+    ) -> None:
+        """Map physical pages so that the byte range `[start, end)` is backed.
+
+        With `piece`, no physical chunk spans an offset `anchor + k * piece`.
+        """
         if not 0 <= start <= end:
             raise ValueError(f"Invalid range [{start}, {end}).")
         if end > self.reserved_size:
@@ -81,15 +101,35 @@ class _VirtualBuffer:
             if unmapped and run_start is None:
                 run_start = g
             elif not unmapped and run_start is not None:
-                self._map_chunk_at(
-                    run_start * self.granularity, (g - run_start) * self.granularity
-                )
+                self._map_run(run_start, g, piece, anchor)
                 # Grant before recording the run as mapped: a failure in a
                 # later run must not leave these granules mapped but
                 # inaccessible, since later commits would skip them.
                 self._grant_access(*self._run_bounds(run_start, g))
                 self._mapped_granules.update(range(run_start, g))
                 run_start = None
+
+    def _map_run(self, first: int, last: int, piece: int, anchor: int) -> None:
+        """Map granules [first, last) as one chunk, or one chunk per piece."""
+        cuts = [first, last]
+        if piece > 0:
+            assert piece % self.granularity == 0 and anchor % self.granularity == 0
+            step, base = piece // self.granularity, anchor // self.granularity
+            first_cut = base + ((first - base) // step + 1) * step
+            cuts = [first, *range(first_cut, last, step), last]
+        num_chunks = len(self._handles)
+        try:
+            for lo, hi in itertools.pairwise(cuts):
+                self._map_chunk_at(
+                    lo * self.granularity, (hi - lo) * self.granularity
+                )
+        except BaseException:
+            # Undo this run's chunks: its granules are not recorded as mapped.
+            for handle, offset, size in self._handles[num_chunks:]:
+                self._driver.unmap(self.base_ptr + offset, size)
+                self._driver.release(handle)
+            del self._handles[num_chunks:]
+            raise
 
     def _run_bounds(self, first: int, last: int) -> tuple[int, int]:
         """Bounds of the maximal contiguous mapped run covering `[first, last)`."""
@@ -321,8 +361,17 @@ class ExtensibleTensor:
         """Grow every segment's committed prefix to the same size."""
         self.resize_segments_([bytes_per_segment] * self.num_segments, zero_new)
 
-    def resize_segments_(self, sizes: Sequence[int], zero_new: bool = False) -> None:
-        """Grow each segment's committed prefix; optionally zero the new bytes."""
+    def resize_segments_(
+        self,
+        sizes: Sequence[int],
+        zero_new: bool = False,
+        chunk_bytes: Sequence[int] | None = None,
+    ) -> None:
+        """Grow each segment's committed prefix; optionally zero the new bytes.
+
+        A positive `chunk_bytes[i]` backs segment i with one physical chunk per
+        `chunk_bytes[i]` bytes from its start (see `rdma_chunk_bytes`).
+        """
         if len(sizes) != self.num_segments:
             raise ValueError(f"Expected {self.num_segments} sizes, got {len(sizes)}.")
         for old, new, capacity in zip(self._committed, sizes, self._segment_capacities):
@@ -336,17 +385,20 @@ class ExtensibleTensor:
                     f"Requested {new} bytes per segment exceeds the "
                     f"segment capacity {capacity}."
                 )
+        pieces = chunk_bytes or [0] * self.num_segments
         grown = [
-            (start + old, start + new)
-            for start, old, new in zip(self._segment_offsets, self._committed, sizes)
+            (start + old, start + new, piece, start)
+            for start, old, new, piece in zip(
+                self._segment_offsets, self._committed, sizes, pieces
+            )
             if new > old
         ]
-        for start, end in grown:
-            self._buffer.ensure_committed_range(start, end)
+        for start, end, piece, anchor in grown:
+            self._buffer.ensure_committed_range(start, end, piece, anchor)
         self._committed = list(sizes)
         if zero_new and grown:
             full = self.full_view()
-            for start, end in grown:
+            for start, end, _, _ in grown:
                 full[start:end].zero_()
 
     def release_physical(self) -> None:
@@ -410,6 +462,26 @@ class ExtensibleTensor:
             any(start <= offset and offset + size <= end for start, end in chunks)
             for offset, size in zip(self._segment_offsets, sizes)
         ]
+
+    def segments_backed_by_chunks(
+        self, sizes: Sequence[int], chunk_bytes: Sequence[int]
+    ) -> list[bool]:
+        """Whether each segment's first `sizes[i]` bytes are backed by one
+        driver allocation per `chunk_bytes[i]`-byte piece from its start, none
+        spanning two pieces; `chunk_bytes[i]` <= 0 means one piece."""
+        chunk_ends = {offset: offset + size for _, offset, size in self._buffer._handles}
+        granularity = self._buffer.granularity
+        backed = []
+        for start, size, piece in zip(self._segment_offsets, sizes, chunk_bytes):
+            piece = piece if piece > 0 else max(size, 1)
+            ok = True
+            for lo in range(0, size, piece):
+                hi = min(lo + piece, size)
+                end = chunk_ends.get(start + lo)
+                ok = ok and end is not None
+                ok = ok and start + hi <= end <= start + _round_up(hi, granularity)
+            backed.append(ok)
+        return backed
 
     @property
     def granularity(self) -> int:

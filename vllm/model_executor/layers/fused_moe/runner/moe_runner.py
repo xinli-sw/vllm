@@ -52,6 +52,7 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
     MoERunnerInterface,
 )
+from vllm.model_executor.layers.fused_moe.runner import aux_quant, shared_add
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
@@ -303,6 +304,11 @@ class MoERunner(MoERunnerInterface):
                 enable_dbo=enable_dbo,
                 mk_can_overlap_shared_experts=can_overlap,
             )
+            aux_quant.register()
+
+        # Set by a model whose consumer of this layer's output can add the shared
+        # expert output itself (runner/shared_add.py).
+        self.fold_shared_add = False
 
         # Needed for string -> MoERunner layer lookup in custom ops.
         self.layer_name = layer_name
@@ -507,6 +513,15 @@ class MoERunner(MoERunnerInterface):
             fused_output_is_reduced = True
         return fused_output, fused_output_is_reduced
 
+    def _final_reduce_is_noop(self, output_is_reduced: bool) -> bool:
+        """True when `_maybe_reduce_final_output` would not all-reduce."""
+        return (
+            self.moe_config.is_sequence_parallel
+            or self.moe_config.skip_final_all_reduce
+            or not (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
+            or output_is_reduced
+        )
+
     def _maybe_reduce_final_output(
         self,
         states: torch.Tensor,
@@ -688,6 +703,17 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
 
+            moex_fold = getattr(self, "_moex_fold_shared", False) and (
+                self.routed_scaling_factor == 1.0
+                and self.routed_output_transform is None
+                and not isinstance(self.router, ZeroExpertRouter)
+                # the shared output is used as is (no TP reduction of it)
+                and (self.moe_config.is_sequence_parallel or self.moe_config.tp_size == 1)
+            )
+            if moex_fold:
+                from vllm.models.deepseek_v32.nvidia.ops import moex_tail
+
+                moex_tail.runner_begin(self)
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
                 topk_weights=topk_weights,
@@ -695,6 +721,8 @@ class MoERunner(MoERunnerInterface):
                 shared_experts=self._shared_experts,
                 shared_experts_input=shared_experts_input,
             )
+            # moex a1fs: the combine kernel already added the shared-expert output
+            self._moex_folded_now = moex_tail.runner_end() if moex_fold else False
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -848,6 +876,27 @@ class MoERunner(MoERunnerInterface):
             )
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
+            if getattr(self, "_moex_folded_now", False):
+                # moex a1fs: the combine kernel already added the shared-expert output
+                shared_output = None
+                self._moex_folded_now = False
+            if (
+                self.fold_shared_add
+                and shared_output is not None
+                and self.routed_output_transform is None
+                and og_hidden_dim_post_xform is None
+                and not isinstance(self.router, ZeroExpertRouter)
+                and fused_output.dim() == 2
+                and (
+                    0 < fused_output.shape[0] <= shared_add.FOLD_MAX_TOKENS
+                    or shared_add.pglue_add3_on(fused_output.shape[0])
+                )
+                and fused_output.shape == shared_output.shape
+                and self._final_reduce_is_noop(fused_output_is_reduced)
+                and shared_add.active()
+            ):
+                # The consumer (the next fused add + RMSNorm) adds them.
+                return shared_add.SharedAddPending(fused_output, shared_output)
             result = (
                 fused_output if shared_output is None else shared_output + fused_output
             )
@@ -991,8 +1040,25 @@ class MoERunner(MoERunnerInterface):
         # before routed expert dispatch.
         shared_experts_overlapping = False
         if self._shared_experts is not None:
+            pre_fn = None
+            if (
+                not self.routed_experts.quant_method.is_monolithic
+                and aux_quant.active()
+            ):
+                # The routed input quantization runs first on the aux stream
+                # (runner/aux_quant.py).
+                kernel = getattr(self._quant_method, "moe_kernel", None)
+                if kernel is not None:
+                    pre_fn = aux_quant.make_pre_fn(
+                        kernel.prepare_finalize, kernel.fused_experts, hidden_states
+                    )
+            if getattr(self, "_moex_layer_start", False):
+                # moex a1f: close the previous layer's Lamport round on a side stream
+                from vllm.models.deepseek_v32.nvidia.ops import moex_tail
+
+                moex_tail.runner_layer_start(hidden_states.device)
             shared_experts_overlapping = self._shared_experts.maybe_forward_async(
-                shared_experts_input
+                shared_experts_input, pre_fn=pre_fn
             )
 
         # If the Runner holds the gate, apply it after the stream sync,

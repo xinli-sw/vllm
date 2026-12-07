@@ -7,6 +7,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import os
+
 import torch
 import torch.nn as nn
 
@@ -18,6 +20,10 @@ from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.dp_vocab_parallel_head import (
+    capped_counts,
+    uniform_counts,
+)
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -597,6 +603,21 @@ class DraftModelSpeculator(BaseSpeculator):
             "(communication: O(2*tp_size) vs O(vocab_size))."
         )
 
+    def _dvp_draft_counts(
+        self,
+        num_reqs: int,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+    ) -> list[int] | None:
+        """Per-DP-rank row bounds of a draft-head evaluation, for the DP
+        vocab-parallel LM head: a FULL graph's (synced) request count, else
+        each rank's synced token count capped at max_num_reqs."""
+        if self.dp_size <= 1:
+            return None
+        if cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            return uniform_counts(num_reqs, self.dp_size)
+        return capped_counts(num_tokens_across_dp, self.max_num_reqs)
+
     def compute_draft_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:
@@ -619,8 +640,28 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
+        if draft_logits is None:
+            # GLM-5.3 c1v S3: inside the draft FULL captures the MTP forward already ran the greedy draft head
+            # (the exact top-1 of the BF16 logits over the whole vocabulary); take its token.
+            take = getattr(self.model, "c1v_take_draft", None)
+            if take is not None:
+                taken = take()
+                if taken is not None:
+                    return taken
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
+        if draft_logits is None:
+            from vllm.model_executor.layers import dvp_fast
+
+            if dvp_fast.greedy_draft_via_top_tokens(self):
+                ids = self.get_draft_top_tokens(hidden_states, spec_step_idx)
+                if dvp_fast.mode() == "verify":
+                    # The served greedy path: full logits + greedy_argmax.
+                    full = greedy_argmax(
+                        self.compute_draft_logits(hidden_states, spec_step_idx)
+                    )
+                    dvp_fast.verifier.full_ids(ids, full)
+                return ids
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:
@@ -785,9 +826,38 @@ class DraftModelSpeculator(BaseSpeculator):
             dcp_local_seq_lens=dcp_local_seq_lens,
         )
 
+    def _skip_indexer_metadata(self) -> bool:
+        """mtail D5 (VLLM_MTAIL_SKIP_IDX_META=auto|0|1|ab, auto = on): when the
+        MTP drafter reuses step 0's top-k in steps 1+
+        (index_share_for_mtp_iteration), the indexer neither runs nor writes its
+        K cache in those steps, so the per-step rebuild of its decode metadata
+        (block table / seq_lens copies, DeepGEMM paged-MQA schedule) has no
+        consumer and is skipped."""
+        if not getattr(self, "share_mtp_topk_indices", False):
+            return False
+        mode = os.environ.get("VLLM_MTAIL_SKIP_IDX_META", "auto").strip().lower()
+        if mode in ("1", "on", "true", "auto"):
+            logger.info_once(
+                "mtail D5: MTP steps 1+ skip the indexer decode-metadata rebuild "
+                "(top-k reused; VLLM_MTAIL_SKIP_IDX_META=%s)",
+                mode,
+            )
+            return True
+        if mode != "ab":
+            return False
+        from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
+
+        lab = get_lockstep_ab()
+        return lab is None or lab.current_arm() == 1
+
     def _update_draft_decode_metadata(
         self, attn_metadata: dict[str, Any], num_reqs: int
     ) -> None:
+        skip_indexer = self._skip_indexer_metadata()
+        if skip_indexer:
+            from vllm.v1.attention.backends.mla.indexer import (
+                DeepseekV32IndexerBackend,
+            )
         if self.block_tables.cp_size > 1:
             prepare_dcp_local_seq_lens(
                 self.input_buffers.dcp_local_seq_lens,
@@ -799,6 +869,8 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         for groups in self.attn_groups:
             for group in groups:
+                if skip_indexer and issubclass(group.backend, DeepseekV32IndexerBackend):
+                    continue
                 group.update_draft_decode_metadata(attn_metadata)
 
     def _map_kernel_block_tables(self) -> None:

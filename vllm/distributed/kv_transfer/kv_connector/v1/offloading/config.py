@@ -4,6 +4,7 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -33,6 +34,8 @@ from vllm.v1.kv_offload.config import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
+logger = init_logger(__name__)
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
@@ -178,6 +181,27 @@ def build_offloading_config(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
+    if (
+        parallel_config.pipeline_parallel_size > 1
+        and worker_kv_bytes_per_block > 0
+        and kv_cache_config.pipeline_stages
+    ):
+        # PP stages hold different layers (e.g. the MTP layer sits on the last
+        # stage), so each worker's own bytes per block differ, while the
+        # scheduler is configured from stage 0. Every worker and the scheduler
+        # must agree on the CPU chunk count, so size every worker's slot by the
+        # largest stage (a few % of CPU memory on the smaller stages).
+        largest_stage = max(
+            stage.bytes_per_block for stage in kv_cache_config.pipeline_stages
+        )
+        if worker_kv_bytes_per_block > largest_stage:
+            logger.warning(
+                "CPU offload under PP: this worker's %d bytes per block exceed the "
+                "largest planned stage (%d); chunk counts may disagree.",
+                worker_kv_bytes_per_block,
+                largest_stage,
+            )
+        worker_kv_bytes_per_block = max(worker_kv_bytes_per_block, largest_stage)
     replicated_layout = (
         vllm_config.model_config.use_mla
         and parallel_config.tensor_parallel_size > 1

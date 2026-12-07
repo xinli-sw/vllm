@@ -3,8 +3,11 @@
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
 import math
+import os
 import time
-from typing import TYPE_CHECKING
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -32,6 +35,30 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Post READs from a dedicated thread (default on). "0" posts them on the
+# caller's thread, as before.
+_ASYNC_POST_ENV = "VLLM_NIXL_ASYNC_POST"
+# Optional control file, re-read at most once a second: "0" or "1" switches
+# posting mode at runtime (in-server A/B). A missing file means the default.
+_ASYNC_POST_CTRL_ENV = "VLLM_NIXL_ASYNC_POST_CTRL"
+# READ watchdog: a request whose READs have been outstanding this long (s)
+# fences its remote engine on this rank, so no new READ follows it onto a path
+# that has stopped completing. NIXL cannot abort a posted READ (UCX does not
+# cancel RMA), so the request keeps its handles and blocks; the scheduler's KV
+# load watchdog (VLLM_KV_LOAD_TIMEOUT_S) fails it with its blocks held until
+# the READs end. "0" disables.
+_READ_TIMEOUT_ENV = "VLLM_NIXL_READ_TIMEOUT_S"
+_READ_TIMEOUT_DEFAULT_S = 60.0
+
+
+@dataclass
+class _PendingPost:
+    """A READ handed to the poster thread, not yet harvested."""
+
+    future: Future
+    dst_engine_id: str
+    remote_rank: int
+
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
@@ -46,6 +73,250 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
 
+        # Off-thread READ posting. Building a READ's descriptor ids and calling
+        # make_prepped_xfer + transfer costs host time linear in blocks x layer
+        # regions (~0.1 ms per 1K tokens of a long-context pull). On the main
+        # thread it delays this rank's next lock-step collective (the MTP
+        # drafter's EP all2all, or the next step), so with data parallelism a
+        # burst of load starts on one rank stalls every rank. NIXL releases the
+        # GIL in makeXferReq/postXferReq and the agent runs with
+        # NIXL_THREAD_SYNC_RW, so one poster thread overlaps them with the
+        # forward. The main thread keeps all bookkeeping: it harvests finished
+        # posts and holds a request out of completion polling until every READ
+        # of it has been posted.
+        self._async_post_capable = bool(getattr(self, "_nixl_sync_rw", False))
+        self._async_post_default = os.environ.get(_ASYNC_POST_ENV, "1") not in (
+            "0",
+            "false",
+            "False",
+        )
+        self._async_post_ctrl = os.environ.get(_ASYNC_POST_CTRL_ENV) or None
+        self._async_post_ctrl_state: tuple[float, bool] = (
+            -math.inf,
+            self._async_post_default,
+        )
+        self._post_executor: ThreadPoolExecutor | None = None
+        # Per request, the READs handed to the poster in posting order.
+        self._pending_posts: dict[ReqId, list[_PendingPost]] = {}
+        # Requests whose READ failed on the poster: their later READs are not
+        # posted (as the synchronous path returns early). Written by the
+        # poster, cleared by the main thread once all posts are harvested.
+        self._post_failed: set[ReqId] = set()
+        if self._async_post_default and not self._async_post_capable:
+            logger.info_once(
+                "NIXL agent has no thread sync mode: posting READs on the "
+                "main thread."
+            )
+
+        # READ watchdog (see _READ_TIMEOUT_ENV).
+        self._read_timeout_s = float(
+            os.environ.get(_READ_TIMEOUT_ENV, _READ_TIMEOUT_DEFAULT_S)
+        )
+        # Request -> when its first READ was handed out (monotonic clock).
+        self._read_started: dict[ReqId, float] = {}
+        self._read_timed_out: set[ReqId] = set()
+
+    def _use_async_post(self) -> bool:
+        """Whether READs started now go to the poster thread."""
+        if not self._async_post_capable:
+            return False
+        ctrl = self._async_post_ctrl
+        if ctrl is None:
+            return self._async_post_default
+        now = time.monotonic()
+        checked, value = self._async_post_ctrl_state
+        if now - checked >= 1.0:
+            try:
+                with open(ctrl) as f:
+                    value = f.read().strip() not in ("0", "")
+            except OSError:
+                value = self._async_post_default
+            self._async_post_ctrl_state = (now, value)
+        return value
+
+    def _check_read_watchdog(self) -> None:
+        """Fence the remote engine of a request whose READs stopped completing."""
+        now = time.monotonic()
+        for req_id, started in list(self._read_started.items()):
+            if req_id not in self._recving_metadata:
+                self._read_started.pop(req_id, None)
+                self._read_timed_out.discard(req_id)
+                continue
+            if req_id in self._read_timed_out or now - started < self._read_timeout_s:
+                continue
+            posted = len(self._recving_transfers.get(req_id, ()))
+            queued = len(self._pending_posts.get(req_id, ()))
+            if not posted and not queued:
+                continue
+            self._read_timed_out.add(req_id)
+            meta = self._recving_metadata[req_id]
+            engine_id = meta.remote.engine_id if meta.remote is not None else None
+            logger.warning(
+                "NIXL READ watchdog: %s has had READs outstanding for %.0f s "
+                "from remote engine %s (%d posted, %d queued) on TP rank %d; "
+                "fencing that engine on this rank. The request keeps its "
+                "blocks until its READs end (NIXL cannot abort a posted READ).",
+                req_id,
+                now - started,
+                engine_id,
+                posted,
+                queued,
+                self.tp_rank,
+            )
+            if engine_id is not None and engine_id in self._remote_agents:
+                # Same route as a lost connection: new reads from the engine
+                # fail fast; its state is released once these READs end.
+                self._failed_remote_engines.add(engine_id)
+                self._disconnected_remote_engines.add(engine_id)
+
+    def _submit_read_post(
+        self,
+        request_id: str,
+        dst_engine_id: str,
+        remote_rank: int,
+        local_xfer_side_handle: int,
+        remote_xfer_side_handle: int,
+        local_desc_kwargs: dict[str, Any],
+        remote_desc_kwargs: dict[str, Any],
+        notif_id: bytes,
+    ) -> None:
+        if self._post_executor is None:
+            self._post_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="vllm-nixl-read-poster"
+            )
+        future = self._post_executor.submit(
+            self._post_read,
+            request_id,
+            local_xfer_side_handle,
+            remote_xfer_side_handle,
+            local_desc_kwargs,
+            remote_desc_kwargs,
+            notif_id,
+        )
+        self._pending_posts.setdefault(request_id, []).append(
+            _PendingPost(future, dst_engine_id, remote_rank)
+        )
+
+    def _post_read(
+        self,
+        request_id: str,
+        local_xfer_side_handle: int,
+        remote_xfer_side_handle: int,
+        local_desc_kwargs: dict[str, Any],
+        remote_desc_kwargs: dict[str, Any],
+        notif_id: bytes,
+    ) -> tuple[int | None, BaseException | None]:
+        """Poster thread: build the descriptor ids and post one READ.
+
+        Returns (handle, error). Touches no bookkeeping besides _post_failed.
+        """
+        if request_id in self._post_failed:
+            # An earlier READ of this request failed: post (and notify) nothing.
+            return None, None
+        handle = None
+        try:
+            remote_ids = self._compute_desc_ids(**remote_desc_kwargs)
+            local_ids = self._compute_desc_ids(**local_desc_kwargs)
+            assert len(local_ids) == len(remote_ids)
+            # int32 C-contiguous ids are passed to NIXL without a copy.
+            handle = self.nixl_wrapper.make_prepped_xfer(
+                "READ",
+                local_xfer_side_handle,
+                np.ascontiguousarray(local_ids, dtype=np.int32),
+                remote_xfer_side_handle,
+                np.ascontiguousarray(remote_ids, dtype=np.int32),
+                notif_msg=notif_id,
+            )
+            self.nixl_wrapper.transfer(handle)
+            return handle, None
+        except BaseException as e:  # noqa: BLE001 - reported by the harvester
+            self._post_failed.add(request_id)
+            return handle, e
+
+    def _harvest_read_posts(self) -> None:
+        """Main thread: collect posted READs, in posting order per request."""
+        if not self._pending_posts:
+            return
+        for req_id, posts in list(self._pending_posts.items()):
+            while posts and posts[0].future.done():
+                post = posts.pop(0)
+                if post.future.cancelled():
+                    continue
+                try:
+                    handle, error = post.future.result()
+                except BaseException as e:  # noqa: BLE001
+                    handle, error = None, e
+                if error is None:
+                    if handle is not None:
+                        self._recving_transfers[req_id].append(handle)
+                    continue
+                self._log_failure(
+                    failure_type="transfer_setup_failed",
+                    req_id=req_id,
+                    msg="Deferring failure reporting until outstanding "
+                    "transfers finish",
+                    error=error,
+                    dst_engine_id=post.dst_engine_id,
+                    remote_rank=post.remote_rank,
+                )
+                if not self._handle_failed_transfer(
+                    req_id, handle, self._recv_failures, error=error
+                ):
+                    assert handle is not None
+                    self._recving_transfers[req_id].append(handle)
+            if not posts:
+                del self._pending_posts[req_id]
+                self._post_failed.discard(req_id)
+
+    def get_transfer_results(self):
+        self._harvest_read_posts()
+        if self._read_started and self._read_timeout_s > 0:
+            self._check_read_watchdog()
+        results = super().get_transfer_results()
+        if self._read_started:
+            for req_id in results.finished_recving:
+                self._read_started.pop(req_id, None)
+                self._read_timed_out.discard(req_id)
+        return results
+
+    def _pop_done_transfers(
+        self, transfers: dict[str, list[int]]
+    ) -> tuple[set[str], set[str]]:
+        if transfers is not self._recving_transfers or not (
+            self._pending_posts
+        ):
+            return super()._pop_done_transfers(transfers)
+        hold = set(self._pending_posts)
+        # A request with READs still on the poster is
+        # not done: hold it out.
+        held = {req_id: transfers.pop(req_id) for req_id in hold if req_id in transfers}
+        try:
+            done, failed = super()._pop_done_transfers(transfers)
+        finally:
+            for req_id, handles in held.items():
+                transfers[req_id] = handles
+        return done, failed
+
+    def _engines_with_inflight_transfers(self) -> set[EngineId]:
+        engines = super()._engines_with_inflight_transfers()
+        # A READ still on the poster will use the remote engine's handles.
+        for req_id in list(self._pending_posts):
+            meta = self._recving_metadata.get(req_id)
+            if meta is not None and meta.remote is not None:
+                engines.add(meta.remote.engine_id)
+        return engines
+
+    def shutdown(self) -> None:
+        executor = getattr(self, "_post_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+            self._post_executor = None
+            try:
+                self._harvest_read_posts()
+            except Exception:
+                logger.exception("NIXL READ harvest failed at shutdown.")
+        super().shutdown()
+
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
@@ -55,7 +326,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # this round's renewals.
         self._send_heartbeats(metadata)
 
+        kvx1 = getattr(self, "_kvx1", None)
+        if kvx1 is not None and getattr(metadata, "kvx1_verify", None):
+            kvx1.verify(metadata.kvx1_verify)
         for req_id, meta in metadata.reqs_to_recv.items():
+            if kvx1 is not None:
+                # Same metadata on every TP worker: one decision per request.
+                kvx1.req_mode[req_id] = bool(getattr(metadata, "kvx1_dedup", True))
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids, self._physical_blocks_per_logical_kv_block
             )
@@ -210,10 +487,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Update last activity from this remote. Mind that cleanup is done on main
         # thread (this one), so we don't race on this structure.
         self._engine_last_active[engine_id] = time.perf_counter()
+        if self._read_timeout_s > 0:
+            self._read_started.setdefault(req_id, time.monotonic())
 
         plan = self.tp_mappings[engine_id]
         remote_info = self.transfer_topo.get_engine_info(engine_id)
         tp_ratio = self.transfer_topo.tp_ratio(remote_info.remote_tp_size)
+        # Post this request's READs on the poster thread. Kept synchronous:
+        # mixed DRAM/device reads, and remote TP > local TP, which notifies the
+        # unread remote ranks right after posting.
+        async_post = (
+            tp_ratio > 0 and not self._mixed_mem_types and self._use_async_post()
+        )
 
         dcp_active = self.dcp_size > 1 or remote_info.remote_dcp_size > 1
         different_block_sizes = (
@@ -452,6 +737,29 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if self.use_mla and tp_ratio < 0 and not self._has_mamba and not dcp_active:
             assert len(read_specs) == 1
 
+        # kvx1 TP-dedup: with replicated MLA KV read from a TP-1 remote, this rank
+        # reads only the stages it owns and pushes them to its TP peers when they
+        # land. Every TP rank evaluates the same conditions, so all take one path.
+        kvx1 = getattr(self, "_kvx1", None)
+        dedup = (
+            kvx1 is not None
+            and kvx1.req_mode.pop(req_id, True)
+            and self.use_mla
+            and not self._has_mamba
+            and not self._mixed_mem_types
+            and not dcp_active
+            and not different_block_sizes
+            and remote_info.remote_tp_size == 1
+            and len(read_specs) == 1
+            and all(stage.pairs.groups_match for stage in stages.values())
+        )
+        if dedup:
+            kvx1.engaged_reqs.add(req_id)
+        if kvx1 is not None and kvx1.verify_on and len(read_specs) == 1:
+            kvx1.note_footprint(
+                req_id, dedup, stages.values(), read_specs[0].local_block_ids
+            )
+
         for i, spec in enumerate(read_specs):
             remote_block_size = remote_info.remote_block_size
             logger.debug(
@@ -488,6 +796,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Read every stage of the remote rank; each holds a slice of the
             # layers when the remote is pipeline-parallel.
             for stage in stages.values():
+                if dedup and not kvx1.owns_stage(stage.pp_rank):
+                    # A TP peer reads this stage and pushes it here; tell P this
+                    # consumer is done with it (P frees after every consumer).
+                    self._kvx1_notify_stage(
+                        req_id,
+                        meta,
+                        engine_id,
+                        stage.pp_rank,
+                        spec.remote_rank,
+                        plan.local_consumers,
+                    )
+                    continue
                 # Once a read routes the request to failure reporting, the
                 # scheduler may free and reuse its blocks, so no sibling READs
                 # may be posted (and P must not be notified).
@@ -506,6 +826,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_agent=self._remote_agents[engine_id][
                         (stage.pp_rank, spec.remote_rank)
                     ],
+                    async_post=async_post,
+                    kvx1_record=dedup,
                 ):
                     return
 
@@ -534,6 +856,34 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         )
                         self.xfer_stats.record_failed_notification()
 
+    def _kvx1_notify_stage(
+        self,
+        req_id: str,
+        meta: ReqMeta,
+        engine_id: str,
+        pp_rank: int,
+        remote_rank: int,
+        consumers: int,
+    ) -> None:
+        """kvx1 TP-dedup: the "done" notification for a stage a TP peer reads."""
+        assert meta.remote is not None
+        notif_id = f"{meta.remote.request_id}:{consumers}".encode()
+        agent = self._remote_agents[engine_id][(pp_rank, remote_rank)]
+        try:
+            self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
+        except Exception as e:
+            self._log_failure(
+                failure_type="notification_failed",
+                msg="P worker blocks will be freed after timeout. "
+                "This may indicate network issues.",
+                req_id=req_id,
+                error=e,
+                dst_engine_id=engine_id,
+                remote_rank=remote_rank,
+                remote_agent_name=agent,
+            )
+            self.xfer_stats.record_failed_notification()
+
     def _read_blocks(
         self,
         read_spec: ReadSpec,
@@ -548,9 +898,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         region_pairs: _RegionPairs,
         remote_region_num_blocks: list[int],
         remote_agent: str,
+        async_post: bool = False,
+        kvx1_record: bool = False,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
+
+        With `async_post`, the descriptor ids are built and the READ is posted
+        on the poster thread; failures are then reported when harvested.
 
         The caller resolves the remote region mapping, block counts and
         notification agent.
@@ -633,6 +988,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     ),
                 )
 
+        if kvx1_record:
+            # kvx1 TP-dedup: the regions and (prefix-trimmed) blocks this READ fills,
+            # pushed to the TP peers once it lands.
+            self._kvx1.record_plan(
+                request_id, list(pairs.local), list(pairs.group), local_block_ids
+            )
+
         # NOTE (nicolo) With homogeneous TP, each TP worker loads KV from
         # corresponding rank. With heterogeneous TP, fixing D>P, the D tp
         # workers will issue xfers to parts of the P worker remote kv caches.
@@ -640,7 +1002,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Get descs ids. Pair k reads remote region pairs.remote[k] into local
         # region pairs.local[k], at its cache group's blocks (its own regions'
         # blocks for region-mapped reads).
-        remote_block_descs_ids = self._compute_desc_ids(
+        remote_desc_kwargs: dict[str, Any] = dict(
             block_ids=remote_block_ids,
             dst_num_blocks=self.dst_num_blocks[dst_engine_id],
             block_size_ratio=None,
@@ -649,7 +1011,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             pairs=(pairs.remote, pairs.remote if by_region else pairs.group),
             ssm_regions=pairs.remote_ssm_regions,
         )
-        local_block_descs_ids = self._compute_desc_ids(
+        local_desc_kwargs: dict[str, Any] = dict(
             block_ids=local_block_ids,
             dst_num_blocks=self.dst_num_blocks[self.engine_id],
             block_size_ratio=block_size_ratio,
@@ -657,6 +1019,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             region_num_blocks=self.region_num_blocks or None,
             pairs=(pairs.local, pairs.local if by_region else pairs.group),
         )
+        if async_post:
+            # Snapshot the id lists: the poster reads them after we return.
+            remote_desc_kwargs["block_ids"] = [list(g) for g in remote_block_ids]
+            local_desc_kwargs["block_ids"] = [list(g) for g in local_block_ids]
+            self._submit_read_post(
+                request_id=request_id,
+                dst_engine_id=dst_engine_id,
+                remote_rank=remote_rank,
+                local_xfer_side_handle=local_xfer_side_handle,
+                remote_xfer_side_handle=remote_xfer_side_handle,
+                local_desc_kwargs=local_desc_kwargs,
+                remote_desc_kwargs=remote_desc_kwargs,
+                notif_id=notif_id,
+            )
+            return True
+        remote_block_descs_ids = self._compute_desc_ids(**remote_desc_kwargs)
+        local_block_descs_ids = self._compute_desc_ids(**local_desc_kwargs)
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
 

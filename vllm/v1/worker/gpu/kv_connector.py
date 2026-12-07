@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 class KVConnector:
     """KVConnector interface used by GPUModelRunner."""
 
+    def pre_update(self, scheduler_output: "SchedulerOutput") -> None:
+        """Called before the step's state update writes to KV blocks."""
+        pass
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -74,6 +78,9 @@ class ActiveKVConnector(KVConnector):
 
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._disabled = False
+        # The scheduler output whose preemptions/evictions were handled early
+        # (pre_update), so pre_forward does not handle them twice.
+        self._preemptions_handled_for: "SchedulerOutput | None" = None
 
         # A KV producer reports each new request's M-RoPE position delta so the
         # scheduler can pass it on to the decode instance.
@@ -82,6 +89,19 @@ class ActiveKVConnector(KVConnector):
             kv_transfer_config is not None and kv_transfer_config.is_kv_producer
         )
         self._mrope_position_deltas: dict[str, int] = {}
+
+    def pre_update(self, scheduler_output: "SchedulerOutput") -> None:
+        """Handle preempted requests and evicted blocks before the step's state
+        update writes to KV blocks (zeroing of new blocks, copy-on-write copies):
+        `handle_preemptions` must read those blocks before they are overwritten.
+        """
+        if self._disabled:
+            return
+        kv_connector_metadata = scheduler_output.kv_connector_metadata
+        if kv_connector_metadata is None:
+            return
+        self.kv_connector.handle_preemptions(kv_connector_metadata)
+        self._preemptions_handled_for = scheduler_output
 
     def pre_forward(
         self,
@@ -94,7 +114,9 @@ class ActiveKVConnector(KVConnector):
 
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
-        self.kv_connector.handle_preemptions(kv_connector_metadata)
+        if self._preemptions_handled_for is not scheduler_output:
+            self.kv_connector.handle_preemptions(kv_connector_metadata)
+        self._preemptions_handled_for = None
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata

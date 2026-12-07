@@ -1632,6 +1632,10 @@ package_data = {
         "py.typed",
         "libs/*.so*",
         "model_executor/layers/fused_moe/configs/*.json",
+        # GLM-5.3 c1 decode kernels (generated CUDA, compiled with NVRTC
+        # at start) and their launch facts
+        "models/deepseek_v32/nvidia/ops/glm53_c1/csrc/*/*.cu",
+        "models/deepseek_v32/nvidia/ops/glm53_c1/*.json",
         # Tuned kernel configs must be explicit: the setuptools-scm git
         # file-finder is inactive when building from a .git-less tree
         # (e.g. tarball/sdist builds), which silently drops them from
@@ -1644,6 +1648,8 @@ package_data = {
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # DP vocab-parallel LM head one-shot collectives (FlashInfer JIT)
+        "model_executor/layers/csrc/*.cu",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         "third_party/flash_linear_attention/LICENSE",

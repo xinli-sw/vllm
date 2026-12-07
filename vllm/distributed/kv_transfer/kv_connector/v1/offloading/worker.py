@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import time
 from collections import defaultdict
+
+import numpy as np
 from dataclasses import replace
 
 import torch
@@ -67,6 +71,25 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        # glm53/prestore D8: same-step loads copied layer by layer, each layer's
+        # kernels waiting only for their own layer (VLLM_PRESTORE_LAYERED=1).
+        self._layered_enabled = os.environ.get(
+            "VLLM_PRESTORE_LAYERED", "0"
+        ).strip().lower() not in ("", "0", "false", "off")
+        # Per offloaded group: the model layer index of each canonical ref.
+        self._ref_layers: list[list[int]] | None = None
+        # Layered same-step load jobs of the step being run.
+        self._layered_jobs: set[int] = set()
+        # glm53/d8fix engagement: layered steps vs per-layer waits (30 s INFO line).
+        self._d8_steps = 0
+        self._d8_waits = 0
+        self._d8_layers: set[int] = set()
+        self._d8_log_t = time.monotonic()
+        # glm53/prestore graceful path: GPU blocks of same-step loads whose lent
+        # chunks could not be read (reported via get_block_ids_with_load_errors,
+        # recomputed by the scheduler), and those jobs (reported as failed).
+        self._load_error_blocks: set[int] = set()
+        self._failed_sync_jobs: set[int] = set()
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -217,6 +240,8 @@ class OffloadingConnectorWorker:
             for layer_name in kv_cache_group.layer_names:
                 group_refs += block_data_refs[layer_name]
             group_data_refs.append(group_refs)
+        if self._layered_enabled:
+            self._ref_layers = _ref_layer_indices(selected_groups, group_data_refs)
 
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
@@ -225,8 +250,37 @@ class OffloadingConnectorWorker:
 
         self._init_worker(canonical_kv_caches)
 
+    def _submit_demotions(self, metadata: OffloadingConnectorMetadata) -> None:
+        """Exclusive tier: copy this step's evicted GPU blocks to the host now.
+
+        Their blocks are reused by this step, so the step's kernels are ordered
+        after the copies on the device (stream wait); the host does not block.
+        """
+        assert self.worker is not None
+        submitted: set[int] = set()
+        for job_id in metadata.demote_jobs:
+            entry = metadata.store_jobs.pop(job_id, None)
+            if entry is None:
+                continue
+            if not self._is_store_writer:
+                self._connector_worker_meta.mark_completed(job_id)
+                continue
+            assert isinstance(entry.src_spec, GPULoadStoreSpec)
+            device_ptrs = resolve_device_pointers(entry.src_spec, self._kv_caches)
+            success = self.worker.submit_store(job_id, device_ptrs, entry.dst_spec)
+            assert success
+            submitted.add(job_id)
+        if submitted:
+            self.worker.stream_wait(submitted)
+
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        # A layered load of the previous step is fully waited for before this
+        # step touches any block (normally done in prepare_store_kv already).
+        self.finish_layered()
+
+        if kv_connector_metadata.demote_jobs:
+            self._submit_demotions(kv_connector_metadata)
 
         # Pop jobs_to_flush from store_jobs into _unsubmitted_store_jobs
         # so the existing submission loop below submits them before wait().
@@ -250,11 +304,36 @@ class OffloadingConnectorWorker:
             assert success
         self._unsubmitted_store_jobs.clear()
 
+        # glm53/prestore: start the READs of lent chunks that a same-step load
+        # consumes in a later step (this stage reaches that step about one step
+        # time from now), then drop prefetches the scheduler gave up on.
+        if kv_connector_metadata.prefetch_jobs or kv_connector_metadata.prefetch_releases:
+            submit_prefetch = getattr(self.worker, "submit_prefetch", None)
+            release_prefetch = getattr(self.worker, "release_prefetch", None)
+            for pf_id, remote_ids in kv_connector_metadata.prefetch_jobs.items():
+                if submit_prefetch is not None:
+                    submit_prefetch(pf_id, remote_ids)
+            for pf_id in kv_connector_metadata.prefetch_releases:
+                if release_prefetch is not None:
+                    release_prefetch(pf_id)
+
         if kv_connector_metadata.jobs_to_flush:
             self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def start_kv_transfers(
+        self, metadata: OffloadingConnectorMetadata, layered_ok: bool = False
+    ):
+        """layered_ok: this step's forward calls wait_for_layer_load() for
+        every attention layer (piecewise / eager), so prestore D8 may copy
+        same-step loads layer by layer."""
         assert self.worker is not None
+        layered = (
+            layered_ok
+            and metadata.prestore
+            and self._layered_enabled
+            and self._ref_layers is not None
+            and hasattr(self.worker, "wait_load_layer")
+        )
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
@@ -272,17 +351,103 @@ class OffloadingConnectorWorker:
                 # Its request already runs this step: no finished_recving.
                 sync_job_ids.add(job_id)
                 self._load_jobs[job_id] = None
-                success = self.worker.submit_load(
-                    job_id, entry.src_spec, device_ptrs, expedited=True
-                )
+                if entry.prefetch_ids or layered:
+                    # glm53/prestore: its lent chunks wait in staging rows; D8
+                    # copies it layer by layer.
+                    success = self.worker.submit_load(
+                        job_id,
+                        entry.src_spec,
+                        device_ptrs,
+                        expedited=True,
+                        prefetch_ids=entry.prefetch_ids or None,
+                        ref_layers=self._ref_layers if layered else None,
+                    )
+                else:
+                    success = self.worker.submit_load(
+                        job_id, entry.src_spec, device_ptrs, expedited=True
+                    )
             else:
                 self._load_jobs[job_id] = entry.req_id
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
             assert success
+        take_load_errors = getattr(self.worker, "take_load_errors", None)
+        if sync_job_ids and take_load_errors is not None:
+            for job_id, positions in take_load_errors().items():
+                entry = metadata.load_jobs[job_id]
+                assert isinstance(entry.dst_spec, GPULoadStoreSpec)
+                dst = np.asarray(entry.dst_spec.block_ids)
+                self._load_error_blocks.update(int(b) for b in dst[positions])
+                self._failed_sync_jobs.add(job_id)
+                logger.warning(
+                    "prestore: same-step load job %d (request %s): %d block(s) not "
+                    "loaded; reported for recompute",
+                    job_id,
+                    entry.req_id,
+                    len(positions),
+                )
         if sync_job_ids:
-            self.worker.wait(sync_job_ids)
+            stream_wait_loads = getattr(self.worker, "stream_wait_loads", None)
+            if metadata.prestore and stream_wait_loads is not None:
+                # glm53/prestore: order this step's kernels after the copies on
+                # the device instead of blocking the host (as demotions do). D8:
+                # up to the stage's first layer only; wait_for_layer_load waits
+                # for the next layer as each attention layer starts.
+                stream_wait_loads(sync_job_ids, first_layer_only=layered)
+                if layered:
+                    self._layered_jobs = set(sync_job_ids)
+                    self._d8_steps += 1
+            else:
+                self.worker.wait(sync_job_ids)
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        """prestore D8: called by the attention layer (MLA) before it runs; the
+        next layer's indexer reads its cache before that layer's hook, so wait
+        for the copies up to the next layer."""
+        if not self._layered_jobs:
+            return
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        try:
+            layer = extract_layer_index(layer_name)
+        except Exception:
+            self.finish_layered()
+            return
+        self.worker.wait_load_layer(self._layered_jobs, layer)  # type: ignore[union-attr]
+        self._d8_waits += 1
+        self._d8_layers.add(layer)
+
+    def finish_layered(self) -> None:
+        """prestore D8: the current stream waits for every layered copy."""
+        if self._layered_jobs:
+            self.worker.stream_wait_loads(self._layered_jobs)  # type: ignore[union-attr]
+            self._layered_jobs = set()
+        if self._d8_steps:
+            now = time.monotonic()
+            if now - self._d8_log_t >= 30.0:
+                # Engagement check: every layered step should show one wait per
+                # attention layer of this stage (waits ~ steps x layers); zero
+                # waits with layered steps means the forward never ordered its
+                # reads after the per-layer copies.
+                layers = self._d8_layers
+                logger.info(
+                    "prestore D8 layer waits (%.0f s): layered steps %d, per-layer "
+                    "waits %d (%d layers, %s..%s)",
+                    now - self._d8_log_t,
+                    self._d8_steps,
+                    self._d8_waits,
+                    len(layers),
+                    min(layers) if layers else "-",
+                    max(layers) if layers else "-",
+                )
+                self._d8_steps = 0
+                self._d8_waits = 0
+                self._d8_layers = set()
+                self._d8_log_t = now
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
+        # The forward is enqueued: nothing may read a layered load's blocks
+        # past this point without its copies (e.g. a layer without the hook).
+        self.finish_layered()
         for job_id, entry in metadata.store_jobs.items():
             if not self._is_store_writer:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
@@ -322,6 +487,13 @@ class OffloadingConnectorWorker:
                     self._failed_recving.add(req_id)
                     finished_recving.add(req_id)
                 continue
+            if job_id in self._failed_sync_jobs:
+                # prestore: its unread blocks were reported as load errors;
+                # the request recomputes them and does not use the tier again.
+                self._failed_sync_jobs.discard(job_id)
+                self._load_jobs.pop(job_id, None)
+                self._connector_worker_meta.mark_completed(job_id, success=False)
+                continue
             if (
                 transfer_result.transfer_time is not None
                 and transfer_result.transfer_size is not None
@@ -341,6 +513,11 @@ class OffloadingConnectorWorker:
                 finished_recving.add(req_id)
 
         return set(), finished_recving
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """GPU blocks of this step's same-step loads left unloaded (prestore)."""
+        out, self._load_error_blocks = self._load_error_blocks, set()
+        return out
 
     def take_failed_recving(self) -> set[ReqId]:
         """Drain the requests whose load failed since the last call."""
@@ -369,3 +546,22 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         if self.worker is not None:
             self.worker.shutdown()
+
+
+def _ref_layer_indices(
+    selected_groups, group_data_refs: list[list[CanonicalKVCacheRef]]
+) -> list[list[int]] | None:
+    """Model layer index of each canonical ref, per offloaded group, when every
+    layer has exactly one ref (prestore D8); None otherwise (no layering)."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    out: list[list[int]] = []
+    for group, refs in zip(selected_groups, group_data_refs):
+        names = list(group.layer_names)
+        if len(names) != len(refs):
+            return None
+        try:
+            out.append([extract_layer_index(n) for n in names])
+        except Exception:
+            return None
+    return out

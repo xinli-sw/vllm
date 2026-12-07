@@ -533,16 +533,35 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
         )
         layer.moe_config.intermediate_size_per_partition = padded_intermediate
 
-        w13, w13_scale, w2, w2_scale = prepare_static_weights_for_trtllm_fp4_moe(
-            w13,
-            w2,
-            w13_scale,
-            w2_scale,
-            hidden_size=w2.size(-2),
-            intermediate_size=w13.size(-2) // 2 if is_gated else w13.size(-2),
-            num_experts=w13.size(0),
-            is_gated_activation=is_gated,
-        )
+        # GLM-5.3: keep a CuTe swap-AB layout copy for decode calls
+        # (VLLM_GLM53_CUTE_SWAPAB), built from the same canonical NVFP4 tensors.
+        from vllm.model_executor.layers.fused_moe import glm53_cute_swapab
+
+        cute_only = False
+        if glm53_cute_swapab.enabled() and is_gated and is_act_and_mul:
+            layer._glm53_cute_swapab = glm53_cute_swapab.build_weights(
+                w13, w13_scale, w2, w2_scale
+            )
+            cute_only = glm53_cute_swapab.only()
+
+        if cute_only:
+            # VLLM_GLM53_CUTE_SWAPAB=only: every call of this layer runs CuTe, so
+            # the trtllm-gen copy is never read. Zero-memory stand-ins keep the
+            # parameters' shapes and dtypes.
+            w13, w13_scale, w2, w2_scale = (
+                glm53_cute_swapab.stand_in(t) for t in (w13, w13_scale, w2, w2_scale)
+            )
+        else:
+            w13, w13_scale, w2, w2_scale = prepare_static_weights_for_trtllm_fp4_moe(
+                w13,
+                w2,
+                w13_scale,
+                w2_scale,
+                hidden_size=w2.size(-2),
+                intermediate_size=w13.size(-2) // 2 if is_gated else w13.size(-2),
+                num_experts=w13.size(0),
+                is_gated_activation=is_gated,
+            )
     else:
         # Swizzle the block scales for other FI NVFP4 MoE kernels.
         w13_scale = swizzle_blockscale(w13_scale)

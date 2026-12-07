@@ -47,6 +47,9 @@ class LRUCachePolicy(CachePolicy):
         self._heap: list[_HeapEntry] = []
         self._next_rank = 0
         self._cache_generation = 0
+        # Ranks below every regular rank, for chunks deprioritized by the
+        # exclusive tier (most recently deprioritized is evicted first).
+        self._cold_rank = 0
 
     def _get_request_rank(self, req_context: ReqContext) -> int:
         state = req_context.get_state(_RequestRank)
@@ -159,12 +162,29 @@ class LRUCachePolicy(CachePolicy):
         self._update_recency(reversed(order_request_keys(key_groups, req_context)))
 
     @override
+    def touch(self, keys: Iterable[OffloadKey]) -> None:
+        self._update_recency(keys)
+
+    @override
+    def deprioritize(self, keys: Iterable[OffloadKey]) -> None:
+        updated_evictable = []
+        for key in keys:
+            if key not in self.chunks:
+                continue
+            self._cold_rank -= 1
+            self._ranks[key] = (self._cold_rank, 0)
+            if key in self._evictable:
+                updated_evictable.append(key)
+        self._update_heap(updated_evictable)
+
+    @override
     def clear(self) -> None:
         self.chunks.clear()
         self._ranks.clear()
         self._evictable.clear()
         self._heap.clear()
         self._next_rank = 0
+        self._cold_rank = 0
         self._cache_generation += 1
 
     @override

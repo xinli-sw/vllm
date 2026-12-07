@@ -289,6 +289,9 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
+    # glm53/kvevict: the request continued a cached prefix (SLRU host tier);
+    # None until its first completed lookup.
+    evict_prot: bool | None = None
 
     def __post_init__(self) -> None:
         self.group_states = tuple(

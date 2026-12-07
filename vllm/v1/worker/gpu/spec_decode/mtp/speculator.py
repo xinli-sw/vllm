@@ -37,6 +37,17 @@ class MTPSpeculator(TargetDependentARSpeculator):
             and hasattr(draft_model.model, "set_skip_topk")
             and hasattr(draft_model.model, "compact_topk_indices")
         )
+        if self.share_mtp_topk_indices:
+            import os
+
+            if os.environ.get("VLLM_MTAIL_SKIP_IDX_META", "0").strip().lower() == "ab":
+                # mtail D5 A/B: register before capture so the drafter's FULL
+                # graphs are captured per arm.
+                from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
+
+                lab = get_lockstep_ab()
+                if lab is not None:
+                    lab.register("idx_meta")
         return draft_model
 
     def on_prefill_begin(self, num_reqs: int) -> None:
@@ -45,10 +56,26 @@ class MTPSpeculator(TargetDependentARSpeculator):
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
 
+    def on_prefill_tail(self, num_reqs: int) -> None:
+        # kdraft G1: the compaction below inside the draft prefill (its CUDA
+        # graph when it has one) instead of eagerly between the two graphs.
+        from vllm.v1.worker.gpu.spec_decode import kdraft_glue
+
+        if (
+            kdraft_glue.glue2_active()
+            and self.share_mtp_topk_indices
+            and self.num_speculative_steps > 1
+        ):
+            self.model.model.compact_topk_indices(self.last_token_indices[:num_reqs])
+
     def on_prefill_end(self, num_reqs: int) -> None:
         # Step 0 (prefill) wrote topk indices for every query token in the
         # multi-token batch. Compact them down to each request's last token so
         # steps 1+ can reuse them from the shared buffer.
+        from vllm.v1.worker.gpu.spec_decode import kdraft_glue
+
+        if kdraft_glue.glue2_active():
+            return  # done in on_prefill_tail (kdraft G1)
         if self.share_mtp_topk_indices and self.num_speculative_steps > 1:
             self.model.model.compact_topk_indices(self.last_token_indices[:num_reqs])
 

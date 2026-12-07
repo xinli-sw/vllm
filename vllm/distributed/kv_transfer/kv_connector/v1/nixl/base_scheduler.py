@@ -497,6 +497,15 @@ class NixlBaseConnectorScheduler:
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         meta = NixlConnectorMetadata()
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kvx1_dedup import (
+            scheduler_mode as _kvx1_scheduler_mode,
+        )
+
+        meta.kvx1_dedup = _kvx1_scheduler_mode()
+        kvx1_verify = getattr(self, "_kvx1_verify_ids", None)
+        if kvx1_verify:
+            meta.kvx1_verify = kvx1_verify
+            self._kvx1_verify_ids = set()
 
         # Loop through scheduled reqs and convert to ReqMeta.
         for req_id, (
@@ -556,6 +565,18 @@ class NixlBaseConnectorScheduler:
         """Stop heartbeating for requests whose KV transfer completed."""
         for req_id in connector_output.finished_recving or ():
             self._stop_heartbeat(req_id)
+        if connector_output.finished_recving:
+            from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kvx1_dedup import (
+                verify_requested as _kvx1_verify_requested,
+            )
+
+            if _kvx1_verify_requested():
+                if getattr(self, "_kvx1_verify_ids", None) is None:
+                    self._kvx1_verify_ids: set[str] = set()
+                self._kvx1_verify_ids.update(
+                    set(connector_output.finished_recving)
+                    - set(connector_output.failed_recving or ())
+                )
 
     def has_pending_push_work(self) -> bool:
         return False

@@ -113,6 +113,7 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
+from vllm.v1.metrics import iteration_record_log
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1892,6 +1893,10 @@ class EngineCoreProc(EngineCore):
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()
+        if records and iteration_record_log.enabled():
+            iteration_record_log.log_iteration_records(
+                self.vllm_config.parallel_config.data_parallel_rank, records
+            )
         # No request output carries the iteration records a dummy batch returns.
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records

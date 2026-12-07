@@ -670,6 +670,16 @@ class Worker(WorkerBase):
         if persistent is not None:
             self._pp_recv_specs = row_specs(persistent.tensors)
 
+        # GLM-5.3 pidx: build the runtime-compiled prefill indexer at load time
+        # when it is enabled at boot, so no serving step pays the nvcc build.
+        if os.environ.get("VLLM_GLM53_INDEXER", "0") not in ("", "0"):
+            self.pidx_ixbuild(os.environ.get("VLLM_GLM53_IX_DEFINES", ""))
+        # GLM-5.3 pidx5: with the FlashInfer selective indexer at boot (or VLLM_GLM53_IX_FISEL_WARM=1 for same-server
+        # A/Bs), allocate its workspace here, before the memory profile, and compile its classes.
+        if (os.environ.get("VLLM_GLM53_INDEXER", "0") == "fisel"
+                or os.environ.get("VLLM_GLM53_IX_FISEL_WARM", "0") == "1"):
+            self.pidx_fiselwarm()
+
         if envs.VLLM_PP_TRANSPORT != "nccl" and self._pp_transport is None:
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
@@ -1059,6 +1069,52 @@ class Worker(WorkerBase):
             self._external_weight_charges.current_bytes,
         )
 
+    def pidx_ixbuild(self, defines: str = "") -> str:
+        """GLM-5.3 pidx: compile (or load from the JIT cache) the glm53_indexer
+        legacy-path library for `defines` (comma list added to the stock cap)
+        on this worker's device; returns the library path. Also an A/B warm-up
+        RPC (/collective_rpc pidx_ixbuild)."""
+        import time
+
+        from vllm.model_executor.kernels.attention.dsa.glm53_indexer import jit
+
+        t0 = time.time()
+        defs = jit.LEGACY_DEFINES + tuple(x for x in defines.split(",") if x)
+        dev = torch.accelerator.current_device_index()
+        path = jit._lib(dev, defs)._name
+        logger.info("glm53_indexer: %s ready in %.1f s", path, time.time() - t0)
+        return str(path)
+
+    def pidx_fiselwarm(self) -> str:
+        """GLM-5.3 pidx5: allocate the FlashInfer selective indexer's workspace on this worker's device and compile
+        every policy class the fused prefill path can reach (glm53_indexer/fisel.py); also an RPC
+        (/collective_rpc pidx_fiselwarm). Returns a summary."""
+        from vllm.model_executor.kernels.attention.dsa.glm53_indexer import fisel
+
+        dev = torch.device("cuda", torch.accelerator.current_device_index())
+        res = fisel.warmup(dev)
+        logger.info("glm53_indexer fisel warm-up: %s", res)
+        return str(res)
+
+    def pidx_ixtiming(self, reset: bool = True) -> str:
+        """GLM-5.3 pidx5 diagnostic RPC: in-situ prefill indexer time per mode since the last read
+        (VLLM_GLM53_IX_TIMING=1)."""
+        from vllm.model_executor.kernels.attention.dsa import glm53_indexer
+
+        return str(glm53_indexer.timing_report(reset))
+
+    def pkern_setenv(self, key: str, value: str) -> str:
+        """GLM-5.3 pkern: same-server A/B toggles (VLLM_SERVER_DEV_MODE
+        /collective_rpc). Sets an env var that a runtime-dispatched kernel
+        path reads per call (eager regions only); returns the old value."""
+        import os
+
+        if not key.startswith(("VLLM_GLM53_", "VLLM_PKERN_", "VLLM_IX_")):
+            raise ValueError(f"pkern_setenv: {key} is not a pkern toggle")
+        old = os.environ.get(key, "")
+        os.environ[key] = value
+        return old
+
     def extend_kv_cache(self, num_blocks: int) -> None:
         """Commit the final size of an extensible KV cache."""
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
@@ -1285,6 +1341,12 @@ class Worker(WorkerBase):
         # Warmup / first-compile is done — activate the `VLLM_GPU_SYNC_CHECK`
         # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.
         enable_gpu_sync_check()
+
+        # Every DP rank starts counting lock-step forwards here, so an in-server
+        # A/B (lockstep_ab.py) switches arms on the same step on all ranks.
+        lockstep_ab = getattr(self.model_runner, "lockstep_ab", None)
+        if lockstep_ab is not None:
+            lockstep_ab.start_serving()
 
         num_kv_blocks = None
         if self.cache_config.enable_extensible_kv_cache:

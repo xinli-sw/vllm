@@ -50,7 +50,14 @@ _SM100F_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] 
     (5120, 1792): {M: (2, 4) for M in range(5, 17)},
     (5120, 3584): {M: (2, 4) for M in range(5, 17)},
     (7168, 256): {14: (8, 2)},
-    (6144, 256): {M: (8, 2) for M in (9, 12, 16)},
+    (6144, 256): {
+        **{M: (8, 2) for M in (9, 12, 16)},
+        # GLM-5.3 decode on GB300 (glm53_decode_gemm extends tier 1 to 64 rows):
+        # cold-L2 CUDA-graph sweep of (split_k, stages), one GB300.
+        **{M: (4, 6) for M in range(17, 33)},
+        **{M: (5, 5) for M in range(33, 49)},
+        **{M: (4, 4) for M in range(49, 65)},
+    },
     (7168, 384): {M: (7, 5) for M in (13, 16)},
 }
 
@@ -92,6 +99,75 @@ def _arch_tuned_configs() -> tuple[
             _SM90_TUNED_SPLITK_CONFIGS,
         )
     return {}, {}
+
+
+def _router_prologue_mode() -> str:
+    """VLLM_GLM53_ROUTER_PROLOGUE: auto (= on) | 0 | 1 | ab (lock-step A/B, per-arm graphs). On: the split-K
+    kernel issues the weight tiles of every pipeline stage before its PDL wait (bit-identical)."""
+    import os
+
+    mode = os.environ.get("VLLM_GLM53_ROUTER_PROLOGUE", "auto").strip().lower()
+    if mode == "auto":
+        return "1"
+    return mode if mode in ("0", "1", "ab") else "0"
+
+
+_ROUTER_PROLOGUE_AB = [None]
+
+
+def router_prologue_on() -> bool:
+    mode = _router_prologue_mode()
+    if mode != "ab":
+        return mode == "1"
+    try:
+        from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
+    except ImportError:
+        return True
+    ab = get_lockstep_ab()
+    if ab is None:
+        return True
+    if _ROUTER_PROLOGUE_AB[0] is None:
+        try:
+            ab.register("glm53_router_prologue", target_graphs=True)
+            logger.info("ll_bf16 split-K router prologue: in-server lock-step A/B registered")
+        except Exception:  # noqa: BLE001 - already registered
+            pass
+        _ROUTER_PROLOGUE_AB[0] = True
+    return ab.current_arm() == 1
+
+
+def _router_owner_reduce_mode() -> str:
+    """VLLM_GLM53_ROUTER_OWNER_REDUCE: 0 (default) | 1 | ab (lock-step A/B, per-arm graphs). On: the split-K kernel sends
+    each partial only to its row's owner rank (st.async + mbarrier) instead of to every rank + a cluster barrier; the
+    owner sums in the same order (bit-identical; moefam3 [L0022])."""
+    import os
+
+    mode = os.environ.get("VLLM_GLM53_ROUTER_OWNER_REDUCE", "0").strip().lower()
+    return mode if mode in ("0", "1", "ab") else "0"
+
+
+_ROUTER_OWNER_AB = [None]
+
+
+def router_owner_reduce_on() -> bool:
+    mode = _router_owner_reduce_mode()
+    if mode != "ab":
+        return mode == "1"
+    try:
+        from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
+    except ImportError:
+        return False
+    ab = get_lockstep_ab()
+    if ab is None:
+        return False
+    if _ROUTER_OWNER_AB[0] is None:
+        try:
+            ab.register("glm53_router_owner_reduce", target_graphs=True)
+            logger.info("ll_bf16 split-K owner reduce: in-server lock-step A/B registered")
+        except Exception:  # noqa: BLE001 - already registered
+            pass
+        _ROUTER_OWNER_AB[0] = True
+    return ab.current_arm() == 1
 
 
 class LLBf16Gemm:
@@ -159,7 +235,7 @@ class LLBf16Gemm:
             output_dtype=output_dtype,
         )
 
-    def _compile_splitk(self, compile_key: CompileKey) -> None:
+    def _compile_splitk(self, compile_key: CompileKey, prime_all: bool = False, owner: bool = False) -> None:
         cute, _ = cute_context()
         from cutlass import BFloat16, Float32
 
@@ -182,6 +258,8 @@ class LLBf16Gemm:
             num_dma_warps=4,
             split_k=compile_key.split_k,
             use_pdl=use_pdl(),
+            prime_all=prime_all,
+            owner_reduce=owner,
         )
         compiled = cute.compile(
             gemm,
@@ -192,7 +270,7 @@ class LLBf16Gemm:
             options="--enable-tvm-ffi",
         )
         self._splitk_cache[
-            (compile_key.split_k, compile_key.num_stages, compile_key.output_dtype)
+            (compile_key.split_k, compile_key.num_stages, compile_key.output_dtype, prime_all, owner)
         ] = compiled
         logger.debug(
             "Compiled ll_bf16_splitk: sk=%d ns=%d",
@@ -242,13 +320,17 @@ class LLBf16Gemm:
 
     def compile(self, compile_key: CompileKey) -> None:
         if compile_key.backend == "splitk":
+            prime = router_prologue_on()
+            owner = router_owner_reduce_on()
             splitk_cache_key = (
                 compile_key.split_k,
                 compile_key.num_stages,
                 compile_key.output_dtype,
+                prime,
+                owner,
             )
             if splitk_cache_key not in self._splitk_cache:
-                self._compile_splitk(compile_key)
+                self._compile_splitk(compile_key, prime, owner)
             return
 
         dotprod_cache_key = (
@@ -305,13 +387,17 @@ class LLBf16Gemm:
         N = router_weight.shape[0]
         compile_key = self.dispatch(M=M, K=K, N=N, output_dtype=output_dtype)
         if compile_key.backend == "splitk":
+            prime = router_prologue_on()
+            owner = router_owner_reduce_on()
             splitk_cache_key = (
                 compile_key.split_k,
                 compile_key.num_stages,
                 compile_key.output_dtype,
+                prime,
+                owner,
             )
             if splitk_cache_key not in self._splitk_cache:
-                self.compile(compile_key)
+                self._compile_splitk(compile_key, prime, owner)
             kernel = self._splitk_cache[splitk_cache_key]
         else:
             dotprod_cache_key = (

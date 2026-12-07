@@ -349,6 +349,32 @@ class GroupedTopKRouter(BaseRouter):
             get_moe_padding_mask(router_logits.shape[0]) if self.masks_padding else None
         )
 
+        if current_platform.is_cuda() and not rocm_aiter_ops.is_fused_moe_enabled():
+            # kmoe B2 (VLLM_KMOE_TOPK, default off): the same top-k on one warp per token, PDL-chained
+            # after the router GEMM; bit-identical outputs (ops/kmoe_topk.py).
+            from vllm.models.deepseek_v32.nvidia.ops import kmoe_topk
+
+            if (
+                kmoe_topk.mode() != "0"
+                and kmoe_topk.active(router_logits.shape[0])
+                and kmoe_topk.matches(
+                    router_logits,
+                    self.e_score_correction_bias,
+                    self.scoring_func,
+                    self.num_expert_group,
+                    self.topk_group,
+                    self.top_k,
+                )
+            ):
+                return kmoe_topk.topk(
+                    router_logits,
+                    self.e_score_correction_bias,
+                    self.top_k,
+                    self.renormalize,
+                    self.routed_scaling_factor,
+                    is_padding,
+                )
+
         # Select grouped_topk implementation
         if rocm_aiter_ops.is_fused_moe_enabled():
             if not rocm_aiter_ops.is_fusion_moe_shared_experts_enabled():

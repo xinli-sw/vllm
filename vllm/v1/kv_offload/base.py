@@ -769,6 +769,14 @@ class OffloadingWorker(ABC):
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None: ...
 
+    def stream_wait(self, job_ids: set[int]) -> None:
+        """Order work later queued on the current device stream after the jobs.
+
+        Unlike wait(), the host does not block: the device stream waits. The
+        default blocks the host, which orders the stream as well.
+        """
+        self.wait(job_ids)
+
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
 

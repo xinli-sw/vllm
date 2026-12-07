@@ -515,6 +515,593 @@ def _fused_norm_rope_kernel(
             )
 
 
+
+@triton.jit
+def _lam_dirty(x, N: tl.constexpr):
+    """1 if any 32-bit word of the BF16 vector x (N even, word-aligned) is the Lamport
+    sentinel 0x80000000 (low half +0.0, high half -0.0), else 0."""
+    b = x.to(tl.uint16, bitcast=True)
+    lo, hi = tl.split(tl.reshape(b, (N // 2, 2)))
+    return tl.max(((lo == 0) & (hi == 0x8000)).to(tl.int32), axis=0)
+
+
+@triton.jit
+def _lam_poll(ptrs, mask, N: tl.constexpr):
+    """Trimmed poll (q_c and kv_c only): load a BF16 vector from a Lamport stage with the stock load,
+    retrying until no word is the sentinel; the returned tensor is the final load itself (same layout as
+    the stock tl.load), so the slice needs no separate reload. Word-safe only where the load is vectorized
+    (whole 32-bit words per instruction: the 2048-wide q_c and 512-wide kv_c rows, ld.volatile.global.v4;
+    an exactness check found them exact) -- never for k_pe / index_k / iw (see _lam_wait)."""
+    x = tl.load(ptrs, mask=mask, other=0.0, volatile=True)
+    if N >= 2:
+        while _lam_dirty(x, N) != 0:
+            x = tl.load(ptrs, mask=mask, other=0.0, volatile=True)
+    return x
+
+
+@triton.jit
+def _lam_wait(base, NWB: tl.constexpr, NW: tl.constexpr):
+    """Spin until none of the NW 32-bit words at `base` (a word-aligned BF16 pointer into the Lamport
+    all-gather stage) is the sentinel 0x80000000; NWB = next power of two >= NW. Every word is read by
+    one 32-bit load, so it is either the sentinel or its final pushed pair, never a torn mix (with
+    16-bit lane loads could see a word's even half before the push landed and its odd half after it,
+    pass the dirty check and keep a stale 0.0). Once a word is observed it stays until this grid has
+    completed (the stage is cleaned two invocations later), so the caller then reloads the slice with
+    the stock load instruction: the arithmetic and its register layout stay the stock kernel's."""
+    if NW > 0:  # (the 1-element index-K dummy of shared layers compiles this as dead code)
+        wptr = base.to(tl.pointer_type(tl.int32))
+        offs = tl.arange(0, NWB)
+        m = offs < NW
+        w = tl.load(wptr + offs, mask=m, other=0, volatile=True)
+        while tl.max((w == -2147483648).to(tl.int32), axis=0) != 0:
+            w = tl.load(wptr + offs, mask=m, other=0, volatile=True)
+
+
+@triton.jit
+def _fused_norm_rope_early_kernel(
+    pos_ptr,
+    # Q RMS norm
+    q_c_ptr,
+    q_c_stride,
+    q_rms_norm_w_ptr,
+    q_rms_eps,
+    q_c_out_ptr,
+    q_c_out_stride,
+    Q_DIM: tl.constexpr,
+    Q_BLOCK_SIZE: tl.constexpr,
+    # KV RMS norm
+    kv_ptr,
+    kv_stride,
+    kv_rms_norm_w_ptr,
+    kv_rms_eps,
+    kv_out_ptr,
+    kv_out_stride,
+    KV_DIM: tl.constexpr,
+    # KV RoPE
+    kpe_ptr,
+    kpe_stride,
+    kpe_rope_cos_sin_cache_ptr,
+    kpe_rope_cos_sin_cache_stride,
+    kpe_out_ptr,
+    kpe_out_stride,
+    KPE_HALF_ROT_DIM: tl.constexpr,
+    # Index K layer norm
+    index_k_ptr,
+    index_k_stride,
+    index_k_layer_norm_w_ptr,
+    index_k_layer_norm_bias_ptr,
+    index_k_layer_norm_eps,
+    INDEX_K_DIM: tl.constexpr,
+    INDEX_K_BLOCK_SIZE: tl.constexpr,
+    # Index K RoPE
+    index_k_rope_cos_sin_cache_ptr,
+    index_k_rope_cos_sin_cache_stride,
+    index_k_out_ptr,
+    index_k_out_stride,
+    INDEX_K_HALF_ROT_DIM: tl.constexpr,
+    # Cache params
+    slot_mapping_ptr,
+    indexer_slot_mapping_ptr,
+    # Index K FP8 cache
+    indexer_cache_ptr,
+    indexer_cache_scale_ptr,
+    indexer_cache_block_size,
+    indexer_cache_stride,
+    INDEXER_CACHE_SHUFFLE: tl.constexpr,
+    INDEXER_CACHE_BLOCK_TILE: tl.constexpr,
+    INDEXER_CACHE_HEAD_TILE: tl.constexpr,
+    INDEXER_CACHE_MX_SCALE: tl.constexpr,
+    # MLA KV cache (concat kv_c_normed + k_pe_roped, uses slot_mapping_ptr)
+    mla_cache_ptr,
+    mla_cache_block_stride,
+    mla_cache_entry_stride,
+    MLA_CACHE_BLOCK_SIZE: tl.constexpr,
+    MLA_CACHE_FP8: tl.constexpr,
+    SKIP_MLA_SCALE: tl.constexpr,
+    mla_cache_scale_ptr,
+    # fp8_ds_mla cache views (block-scaled fp8 NoPE + unquantized bf16 RoPE).
+    # mla_cache_ptr is the fp8 (1-byte) view, so the block/entry strides above
+    # are byte offsets; these two share the same buffer as fp32 / bf16 views.
+    mla_cache_ds_scale_ptr,
+    mla_cache_ds_rope_ptr,
+    MLA_CACHE_DS_MLA: tl.constexpr,
+    MLA_CACHE_NVFP4: tl.constexpr,
+    MLA_NUM_TILES: tl.constexpr,
+    MLA_TILE_DIM: tl.constexpr,
+    # Top k indices
+    topk_indices_ptr,
+    topk_indices_stride,
+    TOPK: tl.constexpr,
+    TOPK_BLOCK_SIZE: tl.constexpr,
+    HAS_INDEXER: tl.constexpr,
+    INDEX_ROPE_INTERLEAVE: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    USE_FNUZ: tl.constexpr,
+    # POLL (GLM-5.3 MID decode): q_c / kv_c / k_pe / index_k (+ the indexer weights,
+    # copied to iw_out) are read from Lamport all-gather stage epochs[0] written by the q_a
+    # GEMM's multicast epilogue (nvidia/ops/glm53_qa_push.py) instead of an all-gather output.
+    lam_ptr=None,
+    lam_epochs_ptr=None,
+    lam_stage_elems=0,
+    lam_row_stride=0,
+    lam_total_packs=0,
+    iw_out_ptr=None,
+    iw_out_stride=0,
+    POLL: tl.constexpr = False,
+    POLL_TRIM: tl.constexpr = False,
+    KV_COL: tl.constexpr = 0,
+    KPE_COL: tl.constexpr = 0,
+    IK_COL: tl.constexpr = 0,
+    IW_COL: tl.constexpr = 0,
+    IW_DIM: tl.constexpr = 32,
+):
+    tok_idx = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(1)
+    # Same math as _fused_norm_rope_kernel, PDL prologue moved up: dependents launch at once
+    # (they wait for this grid's completion anyway), and the step-static loads (norm weights,
+    # positions, cos/sin rows, slot ids) are issued before gdc_wait. In decode those are DRAM
+    # misses (the per-layer weights are read once per forward); only the rows written by the
+    # predecessor (q_c, kv_c, k_pe, index_k) and the top-k buffer fill wait.
+    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    if POLL:
+        # Every program reads the stage index first, then arrives; the last arrival
+        # advances the epoch exactly as the all-gather kernel does (dirty size of this
+        # stage, counter reset, next stage). Reads of the stage itself may continue: the
+        # next user of the buffer cleans this stage only after this grid completes.
+        lam_stage = (tl.load(lam_epochs_ptr, volatile=True).to(tl.uint32, bitcast=True) % 3).to(tl.int32)
+        n_prog = tl.num_programs(0) * tl.num_programs(1)
+        # every thread of this program has its stage value before the program arrives
+        tl.debug_barrier()
+        arrived = tl.atomic_add(lam_epochs_ptr + 1, 1, sem="acq_rel", scope="gpu")
+        if arrived == n_prog - 1:
+            tl.store(lam_epochs_ptr + 2 + lam_stage, lam_total_packs)
+            tl.store(lam_epochs_ptr + 1, 0)
+            tl.store(lam_epochs_ptr, (lam_stage + 1) % 3)
+        lam_row = lam_ptr + lam_stage.to(tl.int64) * lam_stage_elems + tok_idx * lam_row_stride
+        q_c_ptr = lam_ptr + lam_stage.to(tl.int64) * lam_stage_elems
+        q_c_stride = lam_row_stride
+        kv_ptr = q_c_ptr + KV_COL
+        kv_stride = lam_row_stride
+        kpe_ptr = q_c_ptr + KPE_COL
+        kpe_stride = lam_row_stride
+        index_k_ptr = q_c_ptr + IK_COL
+        index_k_stride = lam_row_stride
+    if pid == 3:
+        if not HAS_INDEXER:
+            # Shared layer: reuse the previous indexer layer's top-k; do not
+            # clear the buffer.
+            if POLL and USE_PDL:
+                # In POLL mode no other program waits on the q_a grid (they poll its
+                # pushed rows), so without this wait q_a would be on no completion chain: this
+                # grid (and everything PDL-chained after it) could complete while q_a still runs
+                # its dirty-stage clean. One waiting program per row restores the chain.
+                tl.extra.cuda.gdc_wait()
+            return
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+        # Fill top k indices buffer with -1
+        for i in range(0, TOPK, TOPK_BLOCK_SIZE):
+            offset = i + tl.arange(0, TOPK_BLOCK_SIZE)
+            mask = offset < TOPK
+            tl.store(
+                topk_indices_ptr + tok_idx * topk_indices_stride + offset,
+                -1,
+                mask=mask,
+            )
+        return
+
+    if pid == 2:
+        # Q RMS norm. Runs for every row: under DCP a negative slot only
+        # means another rank owns this token's KV slot, but the query is
+        # still needed on every rank (queries are not sharded), so the
+        # slot-based skip below must not gate it. Padding rows do harmless
+        # row-local extra work (no position load, no cache write).
+        q_block = tl.arange(0, Q_BLOCK_SIZE)
+        q_mask = q_block < Q_DIM
+        q_c_rms_w = tl.load(q_rms_norm_w_ptr + q_block, mask=q_mask)
+        if POLL:
+            if POLL_TRIM:
+                q_c = _lam_poll(q_c_ptr + tok_idx * q_c_stride + q_block, q_mask, Q_BLOCK_SIZE)
+            else:
+                _lam_wait(q_c_ptr + tok_idx * q_c_stride, Q_BLOCK_SIZE // 2, Q_DIM // 2)
+                q_c = tl.load(q_c_ptr + tok_idx * q_c_stride + q_block, mask=q_mask, other=0.0, volatile=True)
+        else:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+            q_c = tl.load(q_c_ptr + tok_idx * q_c_stride + q_block, mask=q_mask, other=0.0)
+        q_c = _rms_norm(q_c, q_c_rms_w, q_rms_eps, Q_DIM)
+        tl.store(q_c_out_ptr + tok_idx * q_c_out_stride + q_block, q_c, mask=q_mask)
+        return
+
+    if slot_mapping_ptr is None:
+        if kv_out_ptr is None and kpe_out_ptr is None and index_k_out_ptr is None:
+            return
+    elif tl.load(slot_mapping_ptr + tok_idx) < 0 and (
+        pid != 1 or (kv_out_ptr is None and kpe_out_ptr is None)
+    ):
+        # Padding, or (under DCP) a token whose KV slot another rank owns.
+        # Dense prefill still consumes the materialized normalized/rotated K
+        # rows on every rank, so pid 1 must produce them even when this rank
+        # must not write the owner-local cache slot.
+        if POLL:
+            # Observe this program's slice before leaving: every pack written into a
+            # stage must land before that stage is cleaned again.
+            if pid == 1:
+                _lam_wait(kv_ptr + tok_idx * kv_stride, KV_DIM // 2, KV_DIM // 2)
+                _lam_wait(kpe_ptr + tok_idx * kpe_stride, KPE_HALF_ROT_DIM, KPE_HALF_ROT_DIM)
+            elif pid == 0:
+                if HAS_INDEXER:
+                    _lam_wait(index_k_ptr + tok_idx * index_k_stride, INDEX_K_BLOCK_SIZE // 2, INDEX_K_DIM // 2)
+                    _lam_wait(lam_row + IW_COL, IW_DIM // 2, IW_DIM // 2)
+                    iw_blk = tl.arange(0, IW_DIM)
+                    iw = tl.load(lam_row + IW_COL + iw_blk, volatile=True)
+                    # the stock path hands every row's weights on (padding rows too)
+                    tl.store(iw_out_ptr + tok_idx * iw_out_stride + iw_blk, iw)
+        return
+
+    if pid == 1:
+        # KV RMS Norm + KV RoPE + MLA concat_and_cache.
+        # Merged so the normed kv_c and RoPE'd k_pe can be written
+        # to the MLA KV cache directly without a separate kernel.
+
+        # KV RMS Norm (result stays in registers for MLA cache write)
+        kv_block = tl.arange(0, KV_DIM)
+        kv_c_rms_w = tl.load(kv_rms_norm_w_ptr + kv_block)
+        pos = tl.load(pos_ptr + tok_idx)
+        cos, sin = _get_cos_sin(
+            kpe_rope_cos_sin_cache_ptr,
+            kpe_rope_cos_sin_cache_stride,
+            pos,
+            KPE_HALF_ROT_DIM,
+        )
+        if POLL:
+            if POLL_TRIM:
+                kv_c = _lam_poll(kv_ptr + tok_idx * kv_stride + kv_block, kv_block < KV_DIM, KV_DIM)
+            else:
+                _lam_wait(kv_ptr + tok_idx * kv_stride, KV_DIM // 2, KV_DIM // 2)
+                kv_c = tl.load(kv_ptr + tok_idx * kv_stride + kv_block, volatile=True)
+        else:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+            kv_c = tl.load(kv_ptr + tok_idx * kv_stride + kv_block)
+        kv_c = _rms_norm(kv_c, kv_c_rms_w, kv_rms_eps, KV_DIM)
+
+        # KV RoPE (interleaved) on k_pe — in registers only.
+        # k_pe is not needed after the cache write (MLA decode reads
+        # from kv_cache), so we skip writing back to kpe_ptr.
+        dim_off = tl.arange(0, KPE_HALF_ROT_DIM)
+        kpe_base = kpe_ptr + tok_idx * kpe_stride
+        if POLL:
+            _lam_wait(kpe_base, KPE_HALF_ROT_DIM, KPE_HALF_ROT_DIM)
+            x1 = tl.load(kpe_base + dim_off * 2, volatile=True).to(tl.float32)
+            x2 = tl.load(kpe_base + dim_off * 2 + 1, volatile=True).to(tl.float32)
+        else:
+            x1 = tl.load(kpe_base + dim_off * 2).to(tl.float32)
+            x2 = tl.load(kpe_base + dim_off * 2 + 1).to(tl.float32)
+        r1 = x1 * cos - x2 * sin
+        r2 = x2 * cos + x1 * sin
+
+        # PCP materializes K for the cross-rank gather, then inserts it into cache.
+        if kv_out_ptr is not None:
+            tl.store(kv_out_ptr + tok_idx * kv_out_stride + kv_block, kv_c)
+        if kpe_out_ptr is not None:
+            tl.store(
+                kpe_out_ptr + tok_idx * kpe_out_stride + dim_off * 2,
+                r1.to(kpe_out_ptr.dtype.element_ty),
+            )
+            tl.store(
+                kpe_out_ptr + tok_idx * kpe_out_stride + dim_off * 2 + 1,
+                r2.to(kpe_out_ptr.dtype.element_ty),
+            )
+
+        if slot_mapping_ptr is not None:
+            # MLA concat_and_cache: write [kv_c_normed, k_pe_roped] to cache.
+            if mla_cache_entry_stride == 0:
+                return
+
+            slot_idx = tl.load(slot_mapping_ptr + tok_idx)
+            if slot_idx < 0:
+                return
+            mla_block_size = MLA_CACHE_BLOCK_SIZE
+            mla_block_idx = slot_idx // mla_block_size
+            mla_block_off = slot_idx % mla_block_size
+
+            if MLA_CACHE_NVFP4:
+                # nvfp4_ds_mla layout (352 B/token, KV_DIM == 512):
+                #   [0, 256)    512 e2m1 NoPE, packed 2/byte (low nibble = even)
+                #   [256, 320)   64 e4m3 RoPE, unscaled
+                #   [320, 352)   32 e4m3 NoPE scales, byte-permuted
+                # Keep in lockstep with concat_and_cache_nvfp4_ds_mla (CUDA) and
+                # nvfp4_sf_byte() in FlashMLA: byte(s) = 8*(s&3) + (s>>2).
+                byte_base = (
+                    mla_block_idx * mla_cache_block_stride
+                    + mla_block_off * mla_cache_entry_stride
+                )
+                kv_2d = tl.reshape(kv_c.to(tl.float32), (MLA_NUM_TILES, MLA_TILE_DIM))
+                amax = tl.max(tl.abs(kv_2d), axis=1, keep_dims=True)
+                # sf = e4m3(max(amax/6, 2^-9)), round-to-nearest like
+                # cvt_warp_fp16_to_fp4.
+                sf8 = tl.maximum(amax * (1.0 / 6.0), 0.001953125).to(tl.float8e4nv)
+                q = kv_2d * (1.0 / sf8.to(tl.float32))
+                qp = tl.reshape(q, (KV_DIM // 2, 2))
+                sel = tl.arange(0, 2)[None, :]
+                even = tl.sum(tl.where(sel == 0, qp, 0.0), axis=1)
+                odd = tl.sum(tl.where(sel == 1, qp, 0.0), axis=1)
+                # Same instruction the CUDA writer uses, so the two are bit-exact
+                # by construction: dest byte = {high: odd, low: even}.
+                packed = tl.inline_asm_elementwise(
+                    "{ .reg .b8 t; .reg .b32 w;"
+                    " cvt.rn.satfinite.e2m1x2.f32 t, $2, $1;"
+                    " mov.b32 w, {t, t, t, t}; and.b32 $0, w, 255; }",
+                    "=r,f,f",
+                    [even, odd],
+                    dtype=tl.int32,
+                    is_pure=True,
+                    pack=1,
+                ).to(tl.uint8)
+                tl.store(
+                    mla_cache_ptr + byte_base + tl.arange(0, KV_DIM // 2),
+                    packed.to(tl.float8e4nv, bitcast=True),
+                )
+                # RoPE: unscaled e4m3, interleaved like the fp8_ds_mla path
+                rope_base = mla_cache_ptr + byte_base + KV_DIM // 2
+                tl.store(rope_base + dim_off * 2, r1.to(tl.float8e4nv))
+                tl.store(rope_base + dim_off * 2 + 1, r2.to(tl.float8e4nv))
+                # scales, permuted: byte(s) = 8*(s&3) + (s>>2)
+                sf_tile = tl.arange(0, MLA_NUM_TILES)
+                sf_perm = 8 * (sf_tile % 4) + (sf_tile // 4)
+                tl.store(
+                    mla_cache_ptr + byte_base + (KV_DIM // 2 + 64) + sf_perm,
+                    tl.reshape(sf8, (MLA_NUM_TILES,)),
+                )
+                return
+
+            if MLA_CACHE_DS_MLA:
+                # fp8_ds_mla layout (DeepSeek-V3.2, KV_DIM == 512): per-128-element
+                # tile of the NoPE is dynamically quantized to fp8 with its own
+                # power-of-two scale stored as float32; the RoPE tail is bf16.
+                #   bytes [0, KV_DIM)            : KV_DIM fp8 NoPE values
+                #   bytes [KV_DIM, KV_DIM + 16)  : MLA_NUM_TILES float32 scales
+                #   bytes [KV_DIM + 16, ...)     : 2 * KPE_HALF_ROT_DIM bf16 RoPE
+                # mla_cache_block_stride / mla_cache_entry_stride are byte strides
+                # (mla_cache_ptr is the 1-byte fp8 view of the uint8 cache).
+                byte_base = (
+                    mla_block_idx * mla_cache_block_stride
+                    + mla_block_off * mla_cache_entry_stride
+                )
+                kv_2d = tl.reshape(kv_c, (MLA_NUM_TILES, MLA_TILE_DIM))
+                tile_amax = tl.max(tl.abs(kv_2d), axis=1, keep_dims=True)
+                # scale = amax / FP8_MAX (fp8 e4m3 max), matching the reference
+                # concat_and_cache_ds_mla kernel; floored to FLT_MIN.
+                tile_scale = tl.maximum(tile_amax * (1.0 / FP8_MAX), 1e-4)
+                tile_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(tile_scale)))
+                kv_c_fp8 = tl.reshape((kv_2d / tile_scale).to(fp8_dtype), (KV_DIM,))
+                tl.store(mla_cache_ptr + byte_base + kv_block, kv_c_fp8)
+                tile_off = tl.arange(0, MLA_NUM_TILES)
+                tl.store(
+                    mla_cache_ds_scale_ptr + byte_base // 4 + KV_DIM // 4 + tile_off,
+                    tl.reshape(tile_scale, (MLA_NUM_TILES,)),
+                )
+                rope_dst = mla_cache_ds_rope_ptr + byte_base // 2 + (KV_DIM // 2 + 8)
+                tl.store(rope_dst + dim_off * 2, r1.to(tl.bfloat16))
+                tl.store(rope_dst + dim_off * 2 + 1, r2.to(tl.bfloat16))
+                return
+
+            dst = (
+                mla_cache_ptr
+                + mla_block_idx * mla_cache_block_stride
+                + mla_block_off * mla_cache_entry_stride
+            )
+            # kv_c_normed (KV_DIM elements)
+            if MLA_CACHE_FP8:
+                scale = 1.0
+                if not SKIP_MLA_SCALE:
+                    scale = tl.load(mla_cache_scale_ptr)
+                    kv_c_fp8 = (kv_c.to(tl.float32) / scale).to(fp8_dtype)
+                else:
+                    kv_c_fp8 = kv_c.to(tl.float32).to(fp8_dtype)
+                tl.store(dst + kv_block, kv_c_fp8)
+            else:
+                tl.store(dst + kv_block, kv_c)
+            # k_pe_roped (from registers, interleaved layout)
+            if MLA_CACHE_FP8:
+                tl.store(dst + KV_DIM + dim_off * 2, (r1 / scale).to(fp8_dtype))
+                tl.store(dst + KV_DIM + dim_off * 2 + 1, (r2 / scale).to(fp8_dtype))
+            else:
+                tl.store(dst + KV_DIM + dim_off * 2, r1)
+                tl.store(dst + KV_DIM + dim_off * 2 + 1, r2)
+    elif pid == 0:
+        if not HAS_INDEXER:
+            # Shared layer: no indexer K to process.
+            return
+        # Fused: Index K LayerNorm + RoPE + FP8 quant + cache write.
+        # Eliminates the separate indexer_k_quant_and_cache kernel launch.
+
+        index_k_block = tl.arange(0, INDEX_K_BLOCK_SIZE)
+        index_k_mask = index_k_block < INDEX_K_DIM
+        index_k_w = tl.load(
+            index_k_layer_norm_w_ptr + index_k_block, mask=index_k_mask
+        ).to(tl.float32)
+        index_k_b = tl.load(
+            index_k_layer_norm_bias_ptr + index_k_block, mask=index_k_mask
+        ).to(tl.float32)
+        pos = tl.load(pos_ptr + tok_idx)
+        in_rope = index_k_block < 2 * INDEX_K_HALF_ROT_DIM
+        if INDEX_ROPE_INTERLEAVE:
+            cos_idx = index_k_block // 2
+            partner_offs = tl.where(in_rope, index_k_block ^ 1, index_k_block)
+            sign = tl.where(index_k_block % 2 == 0, -1.0, 1.0)
+        else:
+            cos_idx = index_k_block % INDEX_K_HALF_ROT_DIM
+            partner_offs = tl.where(
+                in_rope, index_k_block ^ INDEX_K_HALF_ROT_DIM, index_k_block
+            )
+            sign = tl.where(index_k_block < INDEX_K_HALF_ROT_DIM, -1.0, 1.0)
+        cos_full = tl.load(
+            index_k_rope_cos_sin_cache_ptr
+            + pos * index_k_rope_cos_sin_cache_stride
+            + cos_idx,
+            mask=in_rope,
+            other=1.0,
+        ).to(tl.float32)
+        sin_full = tl.load(
+            index_k_rope_cos_sin_cache_ptr
+            + pos * index_k_rope_cos_sin_cache_stride
+            + INDEX_K_HALF_ROT_DIM
+            + cos_idx,
+            mask=in_rope,
+            other=0.0,
+        ).to(tl.float32)
+        w_partner = tl.load(
+            index_k_layer_norm_w_ptr + partner_offs, mask=index_k_mask
+        ).to(tl.float32)
+        b_partner = tl.load(
+            index_k_layer_norm_bias_ptr + partner_offs, mask=index_k_mask
+        ).to(tl.float32)
+        if POLL:
+            _lam_wait(index_k_ptr + tok_idx * index_k_stride, INDEX_K_BLOCK_SIZE // 2, INDEX_K_DIM // 2)
+            index_k = tl.load(
+                index_k_ptr + tok_idx * index_k_stride + index_k_block,
+                mask=index_k_mask,
+                other=0.0,
+                volatile=True,
+            ).to(tl.float32)
+            if HAS_INDEXER:  # (shared layers return above; keeps the None iw_out dead)
+                _lam_wait(lam_row + IW_COL, IW_DIM // 2, IW_DIM // 2)
+                iw_blk = tl.arange(0, IW_DIM)
+                iw = tl.load(lam_row + IW_COL + iw_blk, volatile=True)
+                tl.store(iw_out_ptr + tok_idx * iw_out_stride + iw_blk, iw)
+        else:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+            index_k = tl.load(
+                index_k_ptr + tok_idx * index_k_stride + index_k_block,
+                mask=index_k_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+        # 1. LayerNorm. Keep (mean, rstd) so the RoPE rotation partner can be
+        #    re-normalized in registers below, avoiding a global scratch buffer.
+        mean = tl.sum(index_k, axis=0) / INDEX_K_DIM
+        diff = tl.where(index_k_mask, index_k - mean, 0.0)
+        var = tl.sum(diff * diff, axis=0) / INDEX_K_DIM
+        rstd = tl.rsqrt(var + index_k_layer_norm_eps)
+        normed = (index_k - mean) * rstd * index_k_w + index_k_b
+
+        # 2. RoPE on the rotation region. Supports both interleaved (adjacent
+        #    pairs, e.g. GLM-5.2) and NeoX (split-half, e.g. DeepSeek-V3.2). The
+        #    rotation partner is gathered from the read-only inputs and
+        #    re-normalized with the same (mean, rstd) — no scratch, no atomics.
+        # normed[partner_offs] == (raw_partner - mean) * rstd * w_partner +
+        # b_partner: gather the raw partner and its norm affine (read-only
+        # loads), then apply the same per-token mean/rstd.
+        raw_partner = tl.load(
+            index_k_ptr + tok_idx * index_k_stride + partner_offs,
+            mask=index_k_mask,
+            other=0.0,
+            volatile=POLL,
+        ).to(tl.float32)
+        normed_partner = (raw_partner - mean) * rstd * w_partner + b_partner
+        roped = normed * cos_full + sign * normed_partner * sin_full
+        result = tl.where(in_rope, roped, normed)
+
+        if index_k_out_ptr is not None:
+            tl.store(
+                index_k_out_ptr + tok_idx * index_k_out_stride + index_k_block,
+                result.to(index_k_out_ptr.dtype.element_ty),
+                mask=index_k_mask,
+            )
+
+        # PCP inserts index K after gathering; other paths write it directly.
+        if indexer_cache_ptr is not None and indexer_slot_mapping_ptr is not None:
+            slot_idx = tl.load(indexer_slot_mapping_ptr + tok_idx)
+            _fp8_quant_and_cache_write(
+                result,
+                index_k_mask,
+                slot_idx,
+                indexer_cache_ptr,
+                indexer_cache_scale_ptr,
+                indexer_cache_block_size,
+                indexer_cache_stride,
+                index_k_block,
+                INDEX_K_DIM,
+                INDEXER_CACHE_SHUFFLE,
+                INDEXER_CACHE_BLOCK_TILE,
+                INDEXER_CACHE_HEAD_TILE,
+                INDEXER_CACHE_MX_SCALE,
+                FP8_MAX,
+                USE_FNUZ,
+            )
+
+
+
+def _pdl_prologue_mode() -> str:
+    """VLLM_GLM53_PDL_PROLOGUE: auto (= on) | 0 | 1 | ab (lock-step in-server A/B, per-arm graphs).
+    Selects the early-prologue variants of fused_norm_rope and the PDL add(3) + RMSNorm kernels:
+    identical arithmetic, static loads issued before the PDL wait, dependents launched at once."""
+    import os
+
+    mode = os.environ.get("VLLM_GLM53_PDL_PROLOGUE", "auto").strip().lower()
+    if mode == "auto":
+        return "1"
+    return mode if mode in ("0", "1", "ab") else "0"
+
+
+_PDL_PROLOGUE_AB = [None]
+_PDL_PROLOGUE_LOGGED = [False]
+
+
+def pdl_prologue_on() -> bool:
+    mode = _pdl_prologue_mode()
+    if not _PDL_PROLOGUE_LOGGED[0]:
+        _PDL_PROLOGUE_LOGGED[0] = True
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info(
+            "GLM-5.3 PDL prologue (fused_norm_rope, PDL add/add3 + RMSNorm): mode %s "
+            "(VLLM_GLM53_PDL_PROLOGUE; 1 = early-prologue kernels)", mode
+        )
+    if mode != "ab":
+        return mode == "1"
+    try:
+        from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
+    except ImportError:
+        return True
+    ab = get_lockstep_ab()
+    if ab is None:
+        return True
+    if _PDL_PROLOGUE_AB[0] is None:
+        try:
+            ab.register("glm53_pdl_prologue", target_graphs=True)
+        except Exception:  # noqa: BLE001 - already registered
+            pass
+        _PDL_PROLOGUE_AB[0] = True
+    return ab.current_arm() == 1
+
+
 def fused_norm_rope(
     positions: torch.Tensor,
     q_c: torch.Tensor,
@@ -546,7 +1133,13 @@ def fused_norm_rope(
     k_pe_out: torch.Tensor | None = None,
     index_k_out: torch.Tensor | None = None,
     skip_scale: bool = False,
+    lamport: dict | None = None,
 ) -> torch.Tensor:
+    """lamport (GLM-5.3 MID): read q_c / kv_c / k_pe / index_k from the Lamport
+    all-gather stage written by the q_a GEMM's multicast epilogue. Keys: buf (local AG
+    buffer as BF16), epochs (int32 AG epochs row), stage_elems, row_stride (N), total_packs,
+    iw_out ([tokens, IW_DIM] indexer-weights copy, indexer layers). q_c / kv_c / k_pe /
+    index_k then only give shapes (column slices of a [tokens, N] view)."""
     assert positions.ndim == 1
     assert q_c.ndim == 2
     assert kv_c.ndim == 2
@@ -667,7 +1260,38 @@ def fused_norm_rope(
     pdl_kwargs = (
         {"USE_PDL": use_pdl, "launch_pdl": True} if use_pdl else {"USE_PDL": use_pdl}
     )
-    _fused_norm_rope_kernel[(num_tokens, 4)](
+    kernel = (
+        _fused_norm_rope_early_kernel
+        if use_pdl and pdl_prologue_on()
+        else _fused_norm_rope_kernel
+    )
+    lam_kwargs = {}
+    if lamport is not None:
+        # No slot mapping (dummy / profile runs) is fine: every program still polls its slice.
+        # The kv/k_pe outputs keep pid 0/1 off the 'nothing to write' early return, which
+        # would leave packs of the stage unobserved.
+        assert kernel is _fused_norm_rope_early_kernel
+        assert kv_c_out is not None and k_pe_out is not None
+        iw_out = lamport.get("iw_out")
+        if has_indexer:
+            assert iw_out is not None and iw_out.stride(1) == 1
+        lam_kwargs = dict(
+            lam_ptr=lamport["buf"],
+            lam_epochs_ptr=lamport["epochs"],
+            lam_stage_elems=lamport["stage_elems"],
+            lam_row_stride=lamport["row_stride"],
+            lam_total_packs=lamport["total_packs"],
+            iw_out_ptr=iw_out,
+            iw_out_stride=iw_out.stride(0) if iw_out is not None else 0,
+            POLL=True,
+            POLL_TRIM=bool(lamport.get("trim", False)),
+            KV_COL=q_dim,
+            KPE_COL=q_dim + kv_dim,
+            IK_COL=q_dim + kv_dim + k_pe.shape[-1],
+            IW_COL=q_dim + kv_dim + k_pe.shape[-1] + index_k_dim,
+            IW_DIM=iw_out.shape[-1] if iw_out is not None else 32,
+        )
+    kernel[(num_tokens, 4)](
         positions,
         # Q RMS norm
         q_c,
@@ -742,6 +1366,7 @@ def fused_norm_rope(
         FP8_MAX=_FP8_MAX,
         USE_FNUZ=_USE_FNUZ,
         **pdl_kwargs,
+        **lam_kwargs,
     )
     return q_c_out
 

@@ -37,6 +37,22 @@ def st_shared_remote_f32(remote_addr, val, *, loc=None, ip=None):
     )
 
 
+# moefam3 owner reduce: st.async of one fp32 partial into the owner CTA's DSMEM slot, completing 4 bytes of the
+# owner's mbarrier transaction count (no cluster-wide barrier).
+@dsl_user_op
+def st_async_remote_f32(remote_addr, val, remote_mbar, *, loc=None, ip=None):
+    i32 = _ir.IntegerType.get_signless(32)
+    _llvm.inline_asm(
+        i32,
+        [remote_addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip), remote_mbar.ir_value(loc=loc, ip=ip)],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [$0], $1, [$2]; mov.u32 $3, 0;",
+        "r,f,r,=r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
 class LLBf16SplitK:
     """BF16 router GEMM kernel based on clustered split-K MMA.
 
@@ -85,6 +101,8 @@ class LLBf16SplitK:
         num_dma_warps: int = 4,
         split_k: int = 8,
         use_pdl: bool = False,
+        prime_all: bool = False,
+        owner_reduce: bool = False,
     ):
         """Initialize the split-K kernel configuration.
 
@@ -118,6 +136,11 @@ class LLBf16SplitK:
         self.num_stages = num_stages
         self.split_k = split_k
         self.use_pdl = use_pdl
+        # fuse2 F3c: issue the weight tiles of every pipeline stage before the PDL wait
+        self.prime_all = prime_all
+        # moefam3: split-K partials go only to the owner rank of their row (row % split_k) by st.async on the owner's
+        # mbarrier, instead of to every rank + a cluster barrier; the owner sums them in the same order (bit-identical)
+        self.owner_reduce = owner_reduce
         self.mma_shape = (16, 8, 16)  # mma.sync.aligned.m16n8k16
         self.atom_layout = (1, 1, 1)  # one MMA atom per warp
         self.num_dma_warps = num_dma_warps
@@ -233,6 +256,7 @@ class LLBf16SplitK:
             mbar: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int64, self.num_stages * 2], 8
             ]
+            red_mbar: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
 
         atom_g2s = cute.make_copy_atom(
             cute.nvgpu.cpasync.CopyG2SOp(
@@ -357,6 +381,16 @@ class LLBf16SplitK:
             consumer_group=consumer_group,
         )
 
+        red_mbar_ptr = storage.red_mbar.data_ptr()
+        if const_expr(self.owner_reduce):
+            # This CTA owns rows m % split_k == rank: register the bytes the other ranks will st.async to it, before
+            # the cluster barrier below publishes the initialized barrier to them.
+            if tidx == 0:
+                rank0 = cute.arch.block_idx_in_cluster()
+                cute.arch.mbarrier_init(red_mbar_ptr, 1)
+                owned_rows = (bM - rank0 + self.split_k - 1) // self.split_k
+                cute.arch.mbarrier_init_fence()
+                cute.arch.mbarrier_arrive_and_expect_tx(red_mbar_ptr, owned_rows * bN * 4 * (self.split_k - 1))
         # Peer CTAs must be running before the epilogue's DSMEM stores.
         cute.arch.cluster_arrive_relaxed()
 
@@ -388,28 +422,65 @@ class LLBf16SplitK:
                 pipeline.PipelineUserType.Producer, num_stages
             )
 
-            # Prime the first pipeline stage.
-            mainloop_pipeline.producer_acquire(producer_state)
-            cute.copy(
-                tiled_copy_B,
-                tBgB[None, None, None, k_start],
-                tBsB[None, None, None, producer_state.index],
-                pred=tBpB,
-            )
-            if const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
-            cute.copy(
-                tiled_copy_A,
-                tAgA[None, None, None, k_start],
-                tAsA[None, None, None, producer_state.index],
-                pred=tApA,
-            )
-            mainloop_pipeline.producer_commit(producer_state)
-            cute.arch.cluster_wait()
-            producer_state.advance()
+            if const_expr(self.prime_all):
+                # Prime the pipeline: the weight (B) tiles of up to num_stages stages are
+                # issued before the PDL wait (static data: in decode a DRAM stream that
+                # otherwise starts after the predecessor ends); the activation (A) tiles
+                # and the stage commits follow the wait.
+                num_prime = cutlass.min(num_k_tiles, num_stages)
+                acquire_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, num_stages
+                )
+                for s in cutlass.range(num_prime, unroll=1):
+                    k_pre = k_start + s * self.split_k
+                    self._fill_pred(tBpB_flat, tBcB, k_pre, mB.shape[0], K_total)
+                    mainloop_pipeline.producer_acquire(acquire_state)
+                    cute.copy(
+                        tiled_copy_B,
+                        tBgB[None, None, None, k_pre],
+                        tBsB[None, None, None, acquire_state.index],
+                        pred=tBpB,
+                    )
+                    acquire_state.advance()
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                for s in cutlass.range(num_prime, unroll=1):
+                    k_pre = k_start + s * self.split_k
+                    self._fill_pred(tApA_flat, tAcA, k_pre, mA.shape[0], K_total)
+                    cute.copy(
+                        tiled_copy_A,
+                        tAgA[None, None, None, k_pre],
+                        tAsA[None, None, None, producer_state.index],
+                        pred=tApA,
+                    )
+                    mainloop_pipeline.producer_commit(producer_state)
+                    producer_state.advance()
+                cute.arch.cluster_wait()
 
+            else:
+                # Prime the first pipeline stage.
+                mainloop_pipeline.producer_acquire(producer_state)
+                cute.copy(
+                    tiled_copy_B,
+                    tBgB[None, None, None, k_start],
+                    tBsB[None, None, None, producer_state.index],
+                    pred=tBpB,
+                )
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                cute.copy(
+                    tiled_copy_A,
+                    tAgA[None, None, None, k_start],
+                    tAsA[None, None, None, producer_state.index],
+                    pred=tApA,
+                )
+                mainloop_pipeline.producer_commit(producer_state)
+                cute.arch.cluster_wait()
+                producer_state.advance()
+
+                num_prime = 1
             for k_tile in cutlass.range(
-                k_start + self.split_k, k_tile_count, self.split_k, unroll=1
+                k_start + num_prime * self.split_k, k_tile_count, self.split_k, unroll=1
             ):
                 self._fill_pred(tApA_flat, tAcA, k_tile, mA.shape[0], K_total)
                 self._fill_pred(tBpB_flat, tBcB, k_tile, mB.shape[0], K_total)
@@ -554,37 +625,69 @@ class LLBf16SplitK:
 
             cute.arch.sync_threads()
 
-            # Broadcast this CTA's partials to peer DSMEM.
-            for ei in cutlass.range_constexpr(elems_per_thread):
-                elem_idx = epilogue_slots[ei, mma_tidx]
-                my_slot = cute.domain_offset((cta_rank, elem_idx), partials).iterator
-                my_val = partials[cta_rank, elem_idx]
-                for peer in cutlass.range_constexpr(self.split_k):
-                    remote = set_block_rank(my_slot, cutlass.Int32(peer))
-                    st_shared_remote_f32(remote, my_val)
+            if const_expr(self.owner_reduce):
+                # moefam3: each partial goes only to its row's owner rank (st.async + the owner's mbarrier).
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    local_coord = cute.select(epilogue_slot_coords[elem_idx], mode=[1, 0])
+                    owner = local_coord[0] % self.split_k
+                    if owner != cta_rank:
+                        my_slot = cute.domain_offset((cta_rank, elem_idx), partials).iterator
+                        remote = set_block_rank(my_slot, owner)
+                        remote_mbar = set_block_rank(red_mbar_ptr, owner)
+                        st_async_remote_f32(remote, partials[cta_rank, elem_idx], remote_mbar)
+                # Owned rows: wait for the other ranks' partials, then the same reduction and store.
+                cute.arch.mbarrier_wait(red_mbar_ptr, 0)
+                if const_expr(self.use_pdl) and mma_tidx == 0:
+                    cute.arch.griddepcontrol_launch_dependents()
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    local_coord = cute.select(epilogue_slot_coords[elem_idx], mode=[1, 0])
+                    global_coord = cC[local_coord]
+                    if local_coord[0] % self.split_k == cta_rank:
+                        if cute.elem_less(global_coord, mC.shape):
+                            acc = (
+                                partials[None, elem_idx]
+                                .load()
+                                .reduce(
+                                    cute.ReductionOp.ADD,
+                                    init_val=cutlass.Float32(0.0),
+                                    reduction_profile=0,
+                                )
+                            )
+                            gC[local_coord] = cutlass.Float32(acc).to(gC.element_type)
+            else:
+                # Broadcast this CTA's partials to peer DSMEM.
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    my_slot = cute.domain_offset((cta_rank, elem_idx), partials).iterator
+                    my_val = partials[cta_rank, elem_idx]
+                    for peer in cutlass.range_constexpr(self.split_k):
+                        remote = set_block_rank(my_slot, cutlass.Int32(peer))
+                        st_shared_remote_f32(remote, my_val)
 
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()  # peer DSMEM stores are now visible
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()  # peer DSMEM stores are now visible
 
-            if const_expr(self.use_pdl) and mma_tidx == 0:
-                cute.arch.griddepcontrol_launch_dependents()
-            cute.arch.sync_threads()
+                if const_expr(self.use_pdl) and mma_tidx == 0:
+                    cute.arch.griddepcontrol_launch_dependents()
+                cute.arch.sync_threads()
 
-            # Reduce split-K partials and write global output.
-            for ei in cutlass.range_constexpr(elems_per_thread):
-                elem_idx = epilogue_slots[ei, mma_tidx]
-                local_coord = cute.select(epilogue_slot_coords[elem_idx], mode=[1, 0])
-                global_coord = cC[local_coord]
-                if cute.elem_less(global_coord, mC.shape):
-                    acc = (
-                        partials[None, elem_idx]
-                        .load()
-                        .reduce(
-                            cute.ReductionOp.ADD,
-                            init_val=cutlass.Float32(0.0),
-                            reduction_profile=0,
+                # Reduce split-K partials and write global output.
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    local_coord = cute.select(epilogue_slot_coords[elem_idx], mode=[1, 0])
+                    global_coord = cC[local_coord]
+                    if cute.elem_less(global_coord, mC.shape):
+                        acc = (
+                            partials[None, elem_idx]
+                            .load()
+                            .reduce(
+                                cute.ReductionOp.ADD,
+                                init_val=cutlass.Float32(0.0),
+                                reduction_profile=0,
+                            )
                         )
-                    )
-                    gC[local_coord] = cutlass.Float32(acc).to(gC.element_type)
+                        gC[local_coord] = cutlass.Float32(acc).to(gC.element_type)
 
         cute.arch.sync_threads()

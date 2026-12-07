@@ -15,6 +15,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
+from vllm.model_executor.layers.dp_vocab_parallel_head import get_dvp
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -177,6 +178,17 @@ class LogitsProcessor(PluggableLayer):
             embedding_bias.to(self.head_dtype) if embedding_bias is not None else None,
         )
 
+    def _apply_head_weight(
+        self, hidden_states: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
+        """`_apply_head` with an explicit (unquantized, bias-free) weight: the
+        DP vocab slice of a DP vocab-parallel head."""
+        if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
+            return F.linear(hidden_states, weight)
+        if self.head_dtype == torch.float32 and hidden_states.is_cuda:
+            return torch.mm(hidden_states, weight.t(), out_dtype=self.head_dtype)
+        return F.linear(hidden_states.to(self.head_dtype), weight.to(self.head_dtype))
+
     def _get_logits(
         self,
         hidden_states: torch.Tensor,
@@ -185,7 +197,14 @@ class LogitsProcessor(PluggableLayer):
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
         # Get the logits for the next tokens.
-        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        dvp = get_dvp(lm_head)
+        if dvp is not None:
+            # DP vocab-parallel head: this TP rank's vocab shard, computed
+            # over the DP group (see dp_vocab_parallel_head.py).
+            assert embedding_bias is None
+            logits = dvp.logits(hidden_states, self._apply_head_weight)
+        else:
+            logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if skip_gather:
             return logits
 
@@ -232,28 +251,117 @@ class LogitsProcessor(PluggableLayer):
             )
         tp_size = lm_head.tp_size
 
-        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
-        if self.soft_cap is not None:
-            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
-        if self.scale != 1.0:
-            logits = logits * self.scale
+        dvp = get_dvp(lm_head)
+        if dvp is not None:
+            # DP vocab-parallel head: (max, id) of this TP rank's shard for
+            # this rank's rows, reduced over the DP group's vocab slices.
+            assert embedding_bias is None
+            transform = None
+            if self.soft_cap is not None or self.scale != 1.0:
 
-        self._mask_outside_vocab(logits, lm_head)
+                def transform(logits: torch.Tensor) -> torch.Tensor:
+                    if self.soft_cap is not None:
+                        logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+                    if self.scale != 1.0:
+                        logits = logits * self.scale
+                    return logits
 
-        local_max_vals, local_max_indices = logits.max(dim=-1)
+            fast_pair = None
+            if transform is None:
+                from vllm.model_executor.layers import dvp_fast
+                from vllm.model_executor.layers.dp_vocab_parallel_head import (
+                    fast_top_pairs,
+                )
+                from vllm.v1.worker.gpu.spec_decode import kdraft_glue
 
-        # Convert shard-local indices to global vocab indices.
-        vocab_start = lm_head.shard_indices.org_vocab_start_index
-        global_indices = local_max_indices + vocab_start
+                if (
+                    tp_size == 1
+                    and dvp_fast.mode() != "verify"
+                    and kdraft_glue.active()
+                ):
+                    # kdraft: int64 ids straight from the pair reduction (no
+                    # separate fp32 -> int64 cast kernel); same values.
+                    fast_ids = fast_top_pairs(
+                        dvp,
+                        hidden_states,
+                        self._apply_head_weight,
+                        self.org_vocab_size,
+                        ids_only=True,
+                    )
+                    if fast_ids is not None:
+                        return fast_ids
+                fast_pair = fast_top_pairs(
+                    dvp, hidden_states, self._apply_head_weight, self.org_vocab_size
+                )
+            from vllm.model_executor.layers import dvp_fast
 
-        if tp_size == 1:
-            return global_indices
+            if fast_pair is not None and dvp_fast.mode() == "verify":
+                # Exactness check: fast ids vs the stock path's, on device.
+                fast_ids = (
+                    fast_pair[:, 1].to(torch.int64)
+                    if tp_size == 1
+                    else dvp_fast.tp_top_tokens(fast_pair)
+                )
+                dvp_vals, dvp_ids = dvp.top_tokens(
+                    hidden_states, self._apply_head_weight, transform,
+                    self.org_vocab_size, force_stock=True,
+                )
+                if tp_size == 1:
+                    stock_ids = dvp_ids.to(torch.int64)
+                else:
+                    pair = torch.stack([dvp_vals, dvp_ids], dim=-1)
+                    g = tensor_model_parallel_all_gather(pair, dim=-1)
+                    g = g.view(hidden_states.shape[0], tp_size, 2)
+                    k = g[:, :, 0].argmax(dim=-1, keepdim=True)
+                    stock_ids = g[:, :, 1].gather(dim=-1, index=k).squeeze(-1).to(
+                        torch.int64
+                    )
+                if fast_ids is not None:
+                    dvp_fast.verifier.ids(fast_ids, stock_ids)
+                return stock_ids
+            if fast_pair is not None:
+                # mtail D3: (value, id) pairs from the Lamport path; the TP
+                # reduction below also goes through the TP group's Lamport
+                # all-gather.
+                if tp_size == 1:
+                    return fast_pair[:, 1].to(torch.int64)
+                ids = dvp_fast.tp_top_tokens(fast_pair)
+                if ids is not None:
+                    return ids
+                local_pair = fast_pair
+            else:
+                dvp_vals, dvp_ids = dvp.top_tokens(
+                    hidden_states,
+                    self._apply_head_weight,
+                    transform,
+                    self.org_vocab_size,
+                )
+                if tp_size == 1:
+                    return dvp_ids.to(torch.int64)
+                local_pair = torch.stack([dvp_vals, dvp_ids], dim=-1)
+        else:
+            logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+            if self.soft_cap is not None:
+                logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+            if self.scale != 1.0:
+                logits = logits * self.scale
 
-        # All-gather (value, index) pairs, then reduce to global argmax.
-        # Use float32 to avoid bf16 precision loss on large vocab indices.
-        local_pair = torch.stack(
-            [local_max_vals.float(), global_indices.float()], dim=-1
-        )
+            self._mask_outside_vocab(logits, lm_head)
+
+            local_max_vals, local_max_indices = logits.max(dim=-1)
+
+            # Convert shard-local indices to global vocab indices.
+            vocab_start = lm_head.shard_indices.org_vocab_start_index
+            global_indices = local_max_indices + vocab_start
+
+            if tp_size == 1:
+                return global_indices
+
+            # All-gather (value, index) pairs, then reduce to global argmax.
+            # Use float32 to avoid bf16 precision loss on large vocab indices.
+            local_pair = torch.stack(
+                [local_max_vals.float(), global_indices.float()], dim=-1
+            )
         # [batch, 2] -> [batch, 2 * tp_size]
         gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
@@ -287,6 +395,10 @@ class LogitsProcessor(PluggableLayer):
             raise ValueError(
                 "The local top-k reduction optimization is not supported for "
                 "non-positive logit scaling factors."
+            )
+        if get_dvp(lm_head) is not None:
+            raise NotImplementedError(
+                "get_top_k_tokens is not supported with the DP vocab-parallel head"
             )
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)

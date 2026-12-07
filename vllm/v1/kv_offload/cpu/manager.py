@@ -257,6 +257,34 @@ class CPUOffloadingManager(OffloadingManager):
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
+        self.unpin(keys)
+
+    # glm53/prestore: chunk placement and plain pins for prefetches.
+
+    def chunk_ids(self, keys: Iterable[OffloadKey]) -> list[int]:
+        """Chunk ids of resident keys (ids past the local region are lent)."""
+        ids = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            assert chunk is not None, f"Chunk {key!r} not found in cache"
+            ids.append(chunk.chunk_id)
+        return ids
+
+    def pin(self, keys: Collection[OffloadKey]) -> None:
+        """Keep ready keys resident (a reference, as a load holds) without
+        touching the LRU."""
+        for key in keys:
+            chunk = self._policy.get(key)
+            assert chunk is not None, f"Chunk {key!r} not found in cache"
+            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
+            if chunk.ref_cnt == 0:
+                self._policy.mark_non_evictable(key)
+                self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
+                assert self._num_evictable_cache_chunks >= 0
+            chunk.ref_cnt += 1
+
+    def unpin(self, keys: Collection[OffloadKey]) -> None:
+        """Drop one reference per key (pin() or prepare_load())."""
         for key in keys:
             chunk = self._policy.get(key)
             assert chunk is not None, f"Chunk {key!r} not found"
@@ -559,6 +587,134 @@ class CPUOffloadingManager(OffloadingManager):
     def config_info(self) -> Sequence[ConfigInfoMapping]:
         """Report the CPU cache facts of the one cache this manager holds."""
         return [self._config_info]
+
+    # --- exclusive tier support (see ExclusiveCPUOffloadingManager) ---
+
+    def demote(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        *,
+        protected_keys: Collection[OffloadKey] | None = None,
+    ) -> PrepareStoreOutput | None:
+        """Admit chunks the GPU prefix cache is evicting, in eviction order.
+
+        Resident ready chunks become the most recently used (no copy);
+        the others are allocated as the most recently used, evicting the
+        least recently used chunks as needed. Returns the chunks to copy.
+
+        `protected_keys` (segmented policies, glm53/kvevict): the keys whose GPU
+        block was last released by a request that continued a cached prefix;
+        they enter the protected segment, the other keys probation. None keeps
+        the policy's default placement.
+        """
+        self._policy.set_segment_hint(protected_keys)
+        try:
+            resident = [
+                key
+                for key in keys
+                if (chunk := self._policy.get(key)) is not None and chunk.is_ready
+            ]
+            if resident:
+                self._policy.touch(resident)
+            return self._prepare_store(keys, req_context, allow_partial=True)
+        finally:
+            self._policy.set_segment_hint(None)
+
+    def take_policy_counters(self) -> dict[str, int] | None:
+        """Segment counters of a segmented policy since the last call."""
+        take = getattr(self._policy, "take_counters", None)
+        return take() if take is not None else None
+
+
+class ExclusiveCPUOffloadingManager(CPUOffloadingManager):
+    """A host tier exclusive of the GPU prefix cache.
+
+    A chunk enters the tier only when the GPU prefix cache evicts its block
+    (demote(): GPU -> host), so the host holds what the GPU dropped, not a
+    copy of what the GPU still holds. When a chunk is promoted back to the GPU
+    (a load), the host copy becomes redundant and moves to the cold end of the
+    LRU, so the next demotion reclaims it first (it is kept until then, so a
+    block that is evicted again soon needs no new copy). GPU prefix hits never
+    refresh the host copy. Capacity is therefore HBM + DRAM, not max(HBM, DRAM).
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.num_demoted_chunks = 0
+        self.num_demote_hits = 0
+        self.num_demote_dropped = 0
+        self.num_promoted_chunks = 0
+
+    @override
+    def prepare_load(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> LoadStoreSpec:
+        # A load is a promotion: it does not make the host copy recent.
+        return self._prepare_load(keys, req_context, record_access=False)
+
+    @override
+    def complete_load(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        super().complete_load(keys, req_context)
+        self.num_promoted_chunks += len(keys)
+        self._policy.deprioritize(
+            key
+            for key in keys
+            if (chunk := self._policy.get(key)) is not None and chunk.ref_cnt == 0
+        )
+
+    @override
+    def prepare_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        trigger: StoreTrigger,
+    ) -> PrepareStoreOutput | None:
+        # The exclusive tier is filled by demote() only.
+        return PrepareStoreOutput(
+            keys_to_store=[],
+            store_spec=self._get_load_store_spec([], []),
+            evicted_keys=[],
+        )
+
+    @override
+    def demote(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        *,
+        protected_keys: Collection[OffloadKey] | None = None,
+    ) -> PrepareStoreOutput | None:
+        num_resident = sum(1 for key in keys if self._policy.get(key) is not None)
+        output = super().demote(keys, req_context, protected_keys=protected_keys)
+        self.num_demote_hits += num_resident
+        if output is None:
+            self.num_demote_dropped += len(keys) - num_resident
+            return None
+        self.num_demoted_chunks += len(output.keys_to_store)
+        # A demotion cannot be offered again: the GPU block is reused now.
+        self.num_demote_dropped += sum(
+            1 for key in output.keys_to_retry if self._policy.get(key) is None
+        )
+        return output
+
+    def take_tier_counters(self) -> tuple[int, int, int, int]:
+        counters = (
+            self.num_demoted_chunks,
+            self.num_demote_hits,
+            self.num_demote_dropped,
+            self.num_promoted_chunks,
+        )
+        self.num_demoted_chunks = 0
+        self.num_demote_hits = 0
+        self.num_demote_dropped = 0
+        self.num_promoted_chunks = 0
+        return counters
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats = OffloadingConnectorStats()

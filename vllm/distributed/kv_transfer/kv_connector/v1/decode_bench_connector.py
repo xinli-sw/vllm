@@ -79,6 +79,53 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _indexer_fill_mode() -> str:
+    """VLLM_DECODE_BENCH_INDEXER_FILL: how the DSA indexer's packed FP8 K cache
+    (FP8 keys + embedded scales, a uint8 page) is filled. "random" (default)
+    writes random N(0, 1) BF16 keys through vLLM's own quantize-and-cache op
+    (valid FP8 + scales), so the indexer's top-k sees a continuous score
+    distribution as with real prompts. "zeros" keeps the generic non-floating
+    fill: every prompt key then scores exactly 0 and each row's top-k is an
+    all-tie selection (the behaviour before this option)."""
+    import os
+
+    return os.environ.get("VLLM_DECODE_BENCH_INDEXER_FILL", "random").strip().lower()
+
+
+def _is_packed_indexer_cache(layer_name: str, kv_cache: torch.Tensor) -> bool:
+    """The DSA indexer's FP8 K cache: uint8 [blocks, block_size, head_dim + 4], as
+    registered [blocks, 1, block_size, head_dim + 4] (DeepseekV32IndexerCache
+    squeezes the head dim when it binds the cache)."""
+    return (
+        "indexer" in layer_name
+        and kv_cache.dtype == torch.uint8
+        and (kv_cache.dim() == 3 or (kv_cache.dim() == 4 and kv_cache.shape[1] == 1))
+        and kv_cache.shape[-1] in (64 + 4, 128 + 4)
+    )
+
+
+def _fill_indexer_blocks(kv_cache: torch.Tensor, block_ids: torch.Tensor | None) -> None:
+    """Quantize random N(0, 1) BF16 keys into the given blocks (all when None)."""
+    from vllm import _custom_ops as ops
+    from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+
+    if kv_cache.dim() == 4:
+        kv_cache = kv_cache.squeeze(1)
+    num_blocks, block_size, width = kv_cache.shape
+    head_dim = width - 4
+    dev = kv_cache.device
+    if block_ids is None:
+        block_ids = torch.arange(num_blocks, device=dev, dtype=torch.long)
+    fmt = "mxfp8" if mqa_logits_use_mx_scales() else "ue8m0"
+    offsets = torch.arange(block_size, device=dev, dtype=torch.long)
+    chunk = max(1, (1 << 20) // block_size)  # ~1M keys per quantize call
+    for i in range(0, block_ids.numel(), chunk):
+        ids = block_ids[i : i + chunk]
+        slots = (ids[:, None] * block_size + offsets).reshape(-1)
+        k = torch.randn(slots.numel(), head_dim, device=dev, dtype=torch.bfloat16)
+        ops.indexer_k_quant_and_cache(k, kv_cache, slots, head_dim, fmt)
+
+
 def _get_fp8_dtype(spec: KVCacheSpec, cache_dtype: str) -> torch.dtype | None:
     """The fp8 dtype of a KV cache that stores plain fp8 values as uint8.
 
@@ -508,6 +555,11 @@ class DecodeBenchConnectorWorker:
                     )
                     continue
                 for tensor in tensors:
+                    if _indexer_fill_mode() == "random" and _is_packed_indexer_cache(
+                        layer_name, tensor
+                    ):
+                        _fill_indexer_blocks(tensor, None)
+                        continue
                     fill_dtype = self._fp8_dtypes.get(layer_name, tensor.dtype)
                     self._fill_tensor(tensor, self.fill_mean, self.fill_std, fill_dtype)
                 num_layers += 1
@@ -592,7 +644,20 @@ class DecodeBenchConnectorWorker:
             # — each tensor is a single state buffer with no num_blocks
             # dimension — so fill each tensor in its entirety with the same
             # dummy values.
-            if isinstance(kv_cache, torch.Tensor):
+            if (
+                isinstance(kv_cache, torch.Tensor)
+                and _indexer_fill_mode() == "random"
+                and _is_packed_indexer_cache(layer_name, kv_cache)
+            ):
+                logger.info_once(
+                    "DecodeBenchConnector: filling DSA indexer K caches (e.g. %s, %s) with "
+                    "quantized random keys (VLLM_DECODE_BENCH_INDEXER_FILL=random)",
+                    layer_name,
+                    tuple(kv_cache.shape),
+                )
+                ids = torch.tensor(block_ids, dtype=torch.long, device=kv_cache.device)
+                _fill_indexer_blocks(kv_cache, ids[ids < kv_cache.shape[0]])
+            elif isinstance(kv_cache, torch.Tensor):
                 fill_dtype = self._fp8_dtypes.get(layer_name, kv_cache.dtype)
                 self._fill_block_tensor(
                     kv_cache, block_ids, fill_mean, fill_std, fill_dtype

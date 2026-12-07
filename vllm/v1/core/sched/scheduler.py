@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -47,6 +48,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.metrics import iteration_record_log, request_record_log
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -60,6 +62,7 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
+    create_suf_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -262,6 +265,87 @@ class Scheduler(SchedulerInterface):
         # With either async-load limit, keep requests that may load KV async
         # separate so throttling their loads doesn't block local requests.
         self.async_kv_waiting = create_request_queue(self.policy, tally)
+        # glm53/suf: shortest-uncached-first admission with linear aging
+        # (opt-in). The queues of requests that hold no KV are ordered by
+        # (uncached tokens - aging * seconds waited); see SUFRequestQueue.
+        self.suf_enabled = os.environ.get("VLLM_SUF_ADMISSION", "0") not in (
+            "", "0", "false", "False", "off")
+        if self.suf_enabled and self.policy != SchedulingPolicy.FCFS:
+            logger.warning("VLLM_SUF_ADMISSION ignored: needs --scheduling-policy fcfs")
+            self.suf_enabled = False
+        if self.suf_enabled:
+            self.suf_aging = float(os.environ.get("VLLM_SUF_AGING", "3000"))
+            # Running prefills with a larger key leave budget for ready waiting
+            # requests with a smaller one (preemptive at step granularity).
+            self.suf_yield = os.environ.get("VLLM_SUF_YIELD", "1") not in (
+                "", "0", "false", "False", "off")
+            self._suf_yield_blocked = False
+            # glm53/pcap: a blocked yield is retried after this many seconds
+            # (0 = only an admission unblocks it, the original guard). Without a
+            # retry, one yield that admits nothing (e.g. lookups deferred on
+            # stores in flight) leaves a long running prefill alone at the full
+            # step budget until it ends: head-of-line blocking of every
+            # waiting request on the tray.
+            self.suf_yield_retry_s = float(
+                os.environ.get("VLLM_SUF_YIELD_RETRY_S", "0")
+            )
+            self._suf_yield_blocked_t = 0.0
+            self._suf_yield_retries = 0
+            # glm53/pcap: block only on a yield whose waiting scan had budget and
+            # still admitted nothing. With several running prefills, one that
+            # yields can see its reserve taken by another with a smaller key
+            # (e.g. an aged one); the scan then gets no budget, which is not an
+            # admission failure and must not turn yielding off.
+            self.suf_guard_scan_budget = os.environ.get(
+                "VLLM_SUF_GUARD_SCAN_BUDGET", "0"
+            ) not in ("", "0", "false", "False", "off")
+            # glm53/pcap: block only when the scan stopped on a KV allocation
+            # failure (the guard's purpose: the running prefills must progress to
+            # free blocks). Deferred connector lookups and loads still in flight
+            # clear within a step or two; blocking on them left a long prefill
+            # alone at the full budget (head-of-line blocking).
+            self.suf_guard_alloc_only = os.environ.get(
+                "VLLM_SUF_GUARD_ALLOC_ONLY", "0"
+            ) not in ("", "0", "false", "False", "off")
+            # glm53/prestore: a tier hit loads inside its admission step and
+            # computes its suffix there, so it needs its suffix from the yield
+            # reserve, not one token.
+            self._suf_prestore = os.environ.get("VLLM_PRESTORE", "0").strip().lower() not in (
+                "", "0", "false", "off")
+            self._suf_t0 = time.monotonic()
+            self._suf_probe = None  # connector tier probe, bound after the connector
+            self._suf_probe_failed = False
+            self._suf_log_s = float(os.environ.get("VLLM_SUF_LOG_S", "30"))
+            self._suf_log_t = self._suf_t0
+            self._suf_stats: list[tuple[float, int, int]] = []
+            # glm53/psched: age cap + small bypass (both 0 = off = plain SUF).
+            # With aging 0 the order is shortest-uncached-first (SRPT for running
+            # prefills); a request older than the cap (seconds since it first
+            # entered the queue) is promoted: promoted requests go first, in
+            # arrival order, and stop yielding to younger ones. Requests whose
+            # uncached estimate (waiting) or remaining prompt (running) is at most
+            # the bypass size go before promoted ones, so a promoted backlog
+            # never queues them (their total demand is a small share of a step).
+            # Length-blind: only uncached prefill sizes, ages and constants.
+            # VLLM_SUF_HARD_CAP_S: past it a request goes ahead of the bypass too
+            # (default 2 x the age cap when the bypass is on; bounds every wait).
+            hard_env = os.environ.get("VLLM_SUF_HARD_CAP_S", "")
+            self._suf_set_caps(
+                self.suf_aging,
+                float(os.environ.get("VLLM_SUF_AGE_CAP_S", "0")),
+                int(os.environ.get("VLLM_SUF_SMALL_BYPASS", "0")),
+                float(hard_env) if hard_env else None,
+            )
+            # Same-server A/B: "aging=A cap=X bypass=S" re-read at most once a
+            # second; a change re-keys every waiting request.
+            self._suf_ctrl_path = os.environ.get("VLLM_SUF_CTRL", "")
+            self._suf_ctrl_t = 0.0
+            self._suf_ctrl_mtime = None
+            self._suf_promote_t = 0.0
+            self._suf_n_promoted = 0
+            self._suf_max_promoted_age = 0.0
+            self.waiting = create_suf_request_queue(self._suf_key, tally)
+            self.async_kv_waiting = create_suf_request_queue(self._suf_key, tally)
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
@@ -414,6 +498,20 @@ class Scheduler(SchedulerInterface):
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+        # glm53/prestore: same-step host-tier loads (VLLM_PRESTORE=1). A failed one
+        # is reported as invalid blocks; its request's in-flight output is dropped.
+        self._prestore_on = os.environ.get("VLLM_PRESTORE", "0").strip().lower() not in (
+            "", "0", "false", "off")
+        # A failed same-step load is seen steps after it ran (PP / async scheduling):
+        # a request released meanwhile must keep its blocks fenced in deferred_frees
+        # until then, so that _prestore_evict_released can still reach them.
+        self._prestore_released_hits = (0, 0)
+        if (
+            self._prestore_on
+            and self.vllm_config.max_concurrent_batches > 1
+            and not self.defer_block_free
+        ):
+            self.defer_block_free = True
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
         self.skip_idle_steps = (
             self.use_pp and self.parallel_config.data_parallel_size == 1
@@ -442,6 +540,26 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        if self.suf_enabled:
+            # SUF already orders by uncached prefix; the window would undo it.
+            self.cache_aware_window = 0
+            if self.connector is not None:
+                self._suf_probe = getattr(
+                    self.connector, "probe_num_matched_tokens", None
+                )
+            logger.info(
+                "SUF admission on: waiting requests ordered by uncached tokens "
+                "(GPU prefix cache + %s) - %.0f tokens/s x seconds waited; "
+                "running prefills yield: %s; age cap %.0f s; small bypass %d "
+                "tokens; hard cap %.0f s; ctrl %s",
+                "connector tier probe" if self._suf_probe else "no connector probe",
+                self.suf_aging,
+                self.suf_yield,
+                self.suf_age_cap_s,
+                self.suf_small_bypass,
+                self.suf_hard_cap_s,
+                self._suf_ctrl_path or "off",
+            )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -524,6 +642,19 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        # KV load watchdog: a P->D KV pull that has neither landed nor failed
+        # after this many seconds fails its request (the client gets an
+        # error), as an abort does: the blocks stay held until the connector
+        # reports the transfer ended, so a late write can never reach a reused
+        # block. Without it a stuck transfer parks its request and blocks
+        # forever (NIXL cannot abort a posted READ). "0" disables.
+        self._kv_load_timeout_s = (
+            float(os.environ.get("VLLM_KV_LOAD_TIMEOUT_S", "70"))
+            if self.connector is not None
+            else 0.0
+        )
+        # Request id -> when its async KV load started (monotonic clock).
+        self._kv_load_started: dict[str, float] = {}
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -759,6 +890,16 @@ class Scheduler(SchedulerInterface):
             token_budget = 0
         if self.pp_microbatch_cap is not None and token_budget > 0:
             token_budget = self.pp_microbatch_cap.apply(token_budget)
+        # glm53/pcap: per-step admission record (only steps with waiting work).
+        pcs = (
+            {
+                "b0": token_budget,
+                "yb": int(getattr(self, "_suf_yield_blocked", False)),
+                "sk": {},
+            }
+            if request_record_log.enabled()
+            else None
+        )
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
@@ -801,6 +942,32 @@ class Scheduler(SchedulerInterface):
             long_prefill_token_threshold = max(
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
+
+        # glm53/psched: control file and age-cap promotions, before any key is read.
+        if self.suf_enabled:
+            self._suf_policy_tick()
+        # glm53/suf yield: what ready waiting requests need this step, by key.
+        # Off while the last yield admitted nothing (e.g. the head's KV did not
+        # fit): the running prefills must progress to free blocks.
+        suf_retry = (
+            self.suf_enabled
+            and self._suf_yield_blocked
+            and self.suf_yield_retry_s > 0
+            and time.monotonic() - self._suf_yield_blocked_t >= self.suf_yield_retry_s
+        )
+        suf_demand = (
+            self._suf_ready_demand()
+            if self.suf_enabled
+            and self.suf_yield
+            and self.running
+            and (not self._suf_yield_blocked or suf_retry)
+            else None
+        )
+        if suf_retry and suf_demand:
+            self._suf_yield_retries += 1
+        # Smallest key of a running prefill that left budget this step: the
+        # waiting scan admits nothing at or above it (that prefill goes first).
+        suf_yield_key = None
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -853,6 +1020,21 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
+
+            if suf_demand and request.num_computed_tokens < request.num_prompt_tokens:
+                capped = self._suf_yield_cap(
+                    request, num_new_tokens, token_budget, suf_demand
+                )
+                if capped < num_new_tokens:
+                    key = self._suf_running_key(request)
+                    if suf_yield_key is None or key < suf_yield_key:
+                        suf_yield_key = key
+                    num_new_tokens = capped
+                    if request_record_log.enabled():
+                        request_record_log.bump(request, "yld")
+                    if num_new_tokens <= 0:
+                        req_index += 1
+                        continue
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
@@ -1062,6 +1244,13 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
+        if pcs is not None:
+            pcs["b1"] = token_budget
+            pcs["nr"] = len(self.running)
+            pcs["yk"] = int(suf_yield_key is not None)
+        suf_loads_started = 0
+        suf_scan_budget = token_budget
+        suf_alloc_failed = False
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
@@ -1072,7 +1261,9 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(from_queue: RequestQueue, why: str = "o") -> None:
+                if pcs is not None:
+                    pcs["sk"][why] = pcs["sk"].get(why, 0) + 1
                 request_to_skip = from_queue.pop_request()
                 self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
@@ -1113,18 +1304,32 @@ class Scheduler(SchedulerInterface):
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
                 else:
+                    if pcs is not None:
+                        pcs["brk"] = "slots" if token_budget > 0 else "budget"
                     break
                 if not request_queue or (
                     not loads_only and input_budget <= draft_slots
                 ):
+                    if pcs is not None:
+                        pcs["brk"] = "empty" if not request_queue else "input"
                     break
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
+                if (
+                    suf_yield_key is not None
+                    and request_queue is not self.kv_holding_waiting
+                    and request.suf_key >= suf_yield_key
+                ):
+                    # A running prefill with a smaller key yielded this step.
+                    if pcs is not None:
+                        pcs["brk"] = "ykey"
+                    break
+
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
-                    skip_request(request_queue)
+                    skip_request(request_queue, "blk")
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
@@ -1193,7 +1398,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
-                            skip_request(request_queue)
+                            skip_request(request_queue, "dfr")
                             continue
 
                         if self.prefix_replay_tokens and not (
@@ -1342,6 +1547,8 @@ class Scheduler(SchedulerInterface):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
+                        if pcs is not None:
+                            pcs["brk"] = "ldlim"
                         break
                     take_async_kv = False
                     continue
@@ -1472,7 +1679,7 @@ class Scheduler(SchedulerInterface):
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
-                        skip_request(request_queue)
+                        skip_request(request_queue, "zero")
                         continue
 
                 # During async KV load, no forward pass is run yet.
@@ -1536,6 +1743,9 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    if pcs is not None:
+                        pcs["brk"] = "alloc_ld" if load_kv_async else "alloc"
+                    suf_alloc_failed = True
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1608,12 +1818,30 @@ class Scheduler(SchedulerInterface):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
+                    if self.suf_enabled:
+                        self._suf_note_admit(request)
+                    if request_record_log.enabled():
+                        request_record_log.stamp(request, "adm")
+                        request_record_log.stamp(request, "ld0", overwrite=True)
+                        request_record_log.stamp(
+                            request, "loc", num_new_local_computed_tokens
+                        )
+                        request_record_log.stamp(
+                            request, "ext", num_external_computed_tokens
+                        )
+                        request_record_log.bump(request, "nld")
                     if self.aux_output_connector is not None:
                         self.aux_output_connector.request_loading(
                             request, num_computed_tokens
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                    if self._kv_load_timeout_s > 0 and (
+                        request.kv_transfer_params or {}
+                    ).get("remote_engine_id"):
+                        # A P->D pull (local tier restores have their own
+                        # timeouts and fall back to recompute).
+                        self._kv_load_started[request_id] = time.monotonic()
                     skip_request(request_queue)
                     continue
 
@@ -1646,6 +1874,17 @@ class Scheduler(SchedulerInterface):
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                if self.suf_enabled:
+                    self._suf_note_admit(request)
+                if request_record_log.enabled():
+                    request_record_log.stamp(request, "adm")
+                    request_record_log.stamp(
+                        request, "loc", num_new_local_computed_tokens
+                    )
+                    request_record_log.stamp(
+                        request, "ext", num_external_computed_tokens
+                    )
+                    request_record_log.stamp(request, "run", overwrite=True)
                 self._set_kv_fetch_stage(request, None)
                 drafts_needed = drafts_needed or not self._drafts_unused(
                     request, num_computed_tokens, num_new_tokens
@@ -1692,6 +1931,36 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+            suf_loads_started = num_async_kv_loads
+
+        if self.suf_enabled:
+            # Progress guard: a yield that admitted nothing (e.g. the head's KV
+            # did not fit) turns yielding off until a request is admitted again.
+            admitted = bool(scheduled_new_reqs) or suf_loads_started > 0
+            if (
+                suf_yield_key is not None
+                and not admitted
+                and (not self.suf_guard_scan_budget or suf_scan_budget > 0)
+                and (not self.suf_guard_alloc_only or suf_alloc_failed)
+            ):
+                self._suf_yield_blocked = True
+                self._suf_yield_blocked_t = time.monotonic()
+            elif admitted:
+                self._suf_yield_blocked = False
+            self._suf_maybe_log()
+        if pcs is not None:
+            pc_nw = len(self.waiting) + len(self.kv_holding_waiting) + len(
+                self.async_kv_waiting
+            )
+            if pc_nw or scheduled_new_reqs or pcs["sk"]:
+                pcs["nw"] = pc_nw
+                pcs["adm"] = len(scheduled_new_reqs)
+                pcs["ld"] = suf_loads_started
+                pcs["ya"] = int(getattr(self, "_suf_yield_blocked", False))
+                pcs["kvu"] = round(self.kv_cache_manager.usage, 3)
+                request_record_log.log_step(
+                    self.parallel_config.data_parallel_rank, pcs
+                )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1923,6 +2192,18 @@ class Scheduler(SchedulerInterface):
         # 3. If some tokens (e.g. spec tokens) are rejected later, the number of
         #    computed tokens will be adjusted in update_from_output.
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        if request_record_log.enabled() and num_scheduled_tokens:
+            pc_now = time.time()
+            pc_total = scheduler_output.total_num_scheduled_tokens
+            pc_nreq = len(num_scheduled_tokens)
+            for req_id, num_scheduled_token in num_scheduled_tokens.items():
+                request_record_log.step(
+                    self.requests[req_id],
+                    pc_now,
+                    num_scheduled_token,
+                    pc_total,
+                    pc_nreq,
+                )
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
             request = self.requests[req_id]
             request.num_computed_tokens += num_scheduled_token
@@ -2410,6 +2691,14 @@ class Scheduler(SchedulerInterface):
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
 
+        if (
+            self._prestore_on
+            and kv_connector_output is not None
+            and kv_connector_output.invalid_block_ids
+        ):
+            # glm53/prestore: before the drain returns released blocks to the pool.
+            self._prestore_evict_released(kv_connector_output.invalid_block_ids)
+
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
         if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
@@ -2728,6 +3017,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_mismatch_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
+        if self._kv_load_started:
+            error_req_ids.update(self._expired_kv_loads(kv_connector_output))
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
@@ -2855,6 +3146,11 @@ class Scheduler(SchedulerInterface):
                 # outputs this step.
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
             stats.iteration_records = model_runner_output.iteration_records
+            if iteration_record_log.enabled():
+                iteration_record_log.log_iteration_records(
+                    self.parallel_config.data_parallel_rank,
+                    model_runner_output.iteration_records,
+                )
             eco.scheduler_stats = stats
 
         return engine_core_outputs
@@ -2961,6 +3257,297 @@ class Scheduler(SchedulerInterface):
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
 
+    def _suf_uncached(self, request: Request) -> int:
+        """Tokens of `request` left to compute after the GPU prefix cache and
+        the KV connector's tier, probed without side effects (no references, no
+        LRU touch, no events). Only orders admission: the scheduler still takes
+        the real hit when it admits the request."""
+        request.suf_ext = 0
+        if request.num_computed_tokens:
+            return max(1, request.num_tokens - request.num_computed_tokens)
+        hit = 0
+        try:
+            hit = self.kv_cache_manager.get_num_cached_tokens(request)
+            if self._suf_probe is not None:
+                aligned = hit - hit % self.block_size
+                ext = self._suf_probe(request, aligned)
+                if aligned + ext > hit:
+                    hit = aligned + ext
+                    request.suf_ext = ext
+        except Exception:
+            # An estimate must never break admission: treat the request as cold.
+            if not self._suf_probe_failed:
+                self._suf_probe_failed = True
+                logger.exception("SUF: uncached-token probe failed; assuming cold")
+        return max(1, request.num_tokens - hit)
+
+    # glm53/psched key tiers (lower first):
+    #   hard (age >= hard cap; only with the bypass on) < small bypass
+    #   < promoted (age >= cap) < the rest.
+    # Within the bypass tier and the rest: tokens + aging x arrival time; within
+    # the hard and promoted tiers: arrival time (oldest first).
+    _SUF_HARD_BASE = -3.0e12
+    _SUF_BYPASS_BASE = -2.0e12
+    _SUF_PROMOTED_BASE = -1.0e12
+
+    def _suf_tier(self, age: float) -> int:
+        """0 = normal, 1 = promoted (age cap), 2 = hard (ahead of the bypass)."""
+        if self.suf_hard_cap_s > 0 and age >= self.suf_hard_cap_s:
+            return 2
+        if self.suf_age_cap_s > 0 and age >= self.suf_age_cap_s:
+            return 1
+        return 0
+
+    def _suf_compose(self, tokens: int, t_rel: float, tier: int) -> float:
+        if tier >= 2:
+            return self._SUF_HARD_BASE + t_rel
+        if self.suf_small_bypass and tokens <= self.suf_small_bypass:
+            return self._SUF_BYPASS_BASE + tokens + self.suf_aging * t_rel
+        if tier == 1:
+            return self._SUF_PROMOTED_BASE + t_rel
+        return tokens + self.suf_aging * t_rel
+
+    def _suf_set_caps(self, aging: float, cap: float, bypass: int, hard: float | None) -> None:
+        self.suf_aging = aging
+        self.suf_age_cap_s = cap
+        self.suf_small_bypass = bypass
+        # Without a hard cap, a flood of bypass-sized requests could hold a
+        # promoted one back indefinitely: default to twice the age cap.
+        if hard is None or hard < 0:
+            hard = 2.0 * cap if (cap > 0 and bypass > 0) else 0.0
+        self.suf_hard_cap_s = hard
+
+    def _suf_key(self, request: Request) -> float:
+        """SUFRequestQueue key, set once when the request first enqueues (an
+        age-cap promotion or a control change re-keys it)."""
+        now = time.monotonic()
+        request.suf_est = self._suf_uncached(request)
+        request.suf_t_enq = now
+        request.suf_t_rel = now - self._suf_t0
+        request.suf_tier = 0
+        return self._suf_compose(request.suf_est, request.suf_t_rel, 0)
+
+    def _suf_running_key(self, request: Request) -> float:
+        """A running prefill's key: its remaining prompt tokens instead of the
+        arrival estimate (shortest remaining first), same aging origin; past the
+        age cap it is promoted (oldest first) and stops yielding to younger
+        requests outside the small bypass (past the hard cap, to any)."""
+        t_rel = getattr(request, "suf_t_rel", None)
+        if t_rel is None:  # keyed outside _suf_key (not expected)
+            return request.suf_key - request.suf_est + (
+                request.num_prompt_tokens - request.num_computed_tokens
+            )
+        tier = max(
+            getattr(request, "suf_tier", 0),
+            self._suf_tier(time.monotonic() - request.suf_t_enq),
+        )
+        return self._suf_compose(
+            request.num_prompt_tokens - request.num_computed_tokens, t_rel, tier
+        )
+
+    def _suf_waiting_queues(self) -> tuple[RequestQueue, ...]:
+        return (self.waiting, self.async_kv_waiting)
+
+    def _suf_rekey(self, queue: RequestQueue, requests: list[Request]) -> None:
+        """Re-insert `requests` (members of `queue`) under their new suf_key."""
+        if not requests:
+            return
+        queue.remove_requests(requests)
+        for r in requests:
+            queue.add_request(r)
+
+    def _suf_policy_tick(self) -> None:
+        """Once per schedule(): apply the control file, then promote waiting
+        requests that reached the age cap (at most every 0.2 s)."""
+        now = time.monotonic()
+        if self._suf_ctrl_path and now - self._suf_ctrl_t >= 1.0:
+            self._suf_ctrl_t = now
+            self._suf_read_ctrl(now)
+        if self.suf_age_cap_s <= 0 or now - self._suf_promote_t < 0.2:
+            return
+        self._suf_promote_t = now
+        for queue in self._suf_waiting_queues():
+            if not queue:
+                continue
+            moved = []
+            for r in queue:
+                t_enq = getattr(r, "suf_t_enq", None)
+                if t_enq is None:
+                    continue
+                tier = self._suf_tier(now - t_enq)
+                if tier <= getattr(r, "suf_tier", 0):
+                    continue
+                if getattr(r, "suf_tier", 0) == 0:
+                    self._suf_n_promoted += 1
+                    self._suf_max_promoted_age = max(
+                        self._suf_max_promoted_age, now - t_enq
+                    )
+                r.suf_tier = tier
+                key = self._suf_compose(r.suf_est, r.suf_t_rel, tier)
+                if key != r.suf_key:
+                    r.suf_key = key
+                    moved.append(r)
+            self._suf_rekey(queue, moved)
+
+    def _suf_read_ctrl(self, now: float) -> None:
+        try:
+            st = os.stat(self._suf_ctrl_path)
+            if st.st_mtime == self._suf_ctrl_mtime:
+                return
+            self._suf_ctrl_mtime = st.st_mtime
+            with open(self._suf_ctrl_path) as f:
+                kv = dict(p.split("=", 1) for p in f.read().split() if "=" in p)
+            aging = float(kv.get("aging", self.suf_aging))
+            cap = float(kv.get("cap", self.suf_age_cap_s))
+            bypass = int(kv.get("bypass", self.suf_small_bypass))
+            hard = float(kv["hard"]) if "hard" in kv else None
+        except FileNotFoundError:
+            return
+        except Exception:
+            logger.exception("SUF ctrl: unreadable %s; unchanged", self._suf_ctrl_path)
+            return
+        old = (self.suf_aging, self.suf_age_cap_s, self.suf_small_bypass, self.suf_hard_cap_s)
+        self._suf_set_caps(aging, cap, bypass, hard)
+        if old == (self.suf_aging, self.suf_age_cap_s, self.suf_small_bypass, self.suf_hard_cap_s):
+            return
+        n = 0
+        for queue in self._suf_waiting_queues():
+            reqs = [r for r in queue if getattr(r, "suf_t_enq", None) is not None]
+            for r in reqs:
+                r.suf_tier = self._suf_tier(now - r.suf_t_enq)
+                r.suf_key = self._suf_compose(r.suf_est, r.suf_t_rel, r.suf_tier)
+            self._suf_rekey(queue, reqs)
+            n += len(reqs)
+        logger.info(
+            "SUF ctrl: aging %.0f, age cap %.0f s, small bypass %d, hard cap %.0f s "
+            "(re-keyed %d waiting)",
+            self.suf_aging,
+            self.suf_age_cap_s,
+            self.suf_small_bypass,
+            self.suf_hard_cap_s,
+            n,
+        )
+
+    def _suf_ready_demand(self) -> list[tuple[float, int]]:
+        """(key, tokens this step) of waiting requests that could compute now,
+        by key: loaded KV holders (exact remainder) and the first plain waiting
+        requests (arrival estimate; 1 token for one that must load from the
+        connector first, which only needs the waiting scan to run)."""
+        if len(self.running) >= self.max_num_active_reqs:
+            return []
+        demand = []
+        for r in self.kv_holding_waiting:
+            key = getattr(r, "suf_key", None)
+            if key is None or not r.num_computed_tokens:
+                continue
+            # A finished load is promoted to WAITING only when the waiting scan
+            # reaches it (_handle_blocked_waiting_request): count it as ready.
+            if r.status == RequestStatus.WAITING or (
+                r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and r.request_id in self.finished_recving_kv_req_ids
+            ):
+                demand.append((key, max(1, r.num_tokens - r.num_computed_tokens)))
+        n = 0
+        for r in self.waiting:
+            if r.status != RequestStatus.WAITING or r.num_computed_tokens:
+                continue
+            demand.append(
+                (r.suf_key, 1 if r.suf_ext and not self._suf_prestore else r.suf_est)
+            )
+            n += 1
+            if n >= 8:
+                break
+        demand.sort(key=lambda d: d[0])
+        return demand
+
+    def _suf_yield_cap(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        token_budget: int,
+        demand: list[tuple[float, int]],
+    ) -> int:
+        """Chunk for a running prefill that leaves room for ready waiting
+        requests with a smaller key."""
+        if getattr(request, "suf_key", None) is None:
+            return num_new_tokens
+        key = self._suf_running_key(request)
+        reserve = 0
+        for k, tokens in demand:
+            if k >= key:
+                break
+            reserve += tokens
+            if reserve >= token_budget:
+                break
+        if not reserve:
+            return num_new_tokens
+        return min(num_new_tokens, token_budget - reserve)
+
+    def _suf_note_admit(self, request: Request) -> None:
+        """Record an admission (first schedule or async-load start) for the log."""
+        t_enq = getattr(request, "suf_t_enq", None)
+        if t_enq is None or getattr(request, "suf_admitted", False):
+            return
+        request.suf_admitted = True
+        self._suf_stats.append(
+            (
+                time.monotonic() - t_enq,
+                request.suf_est,
+                request.num_tokens - request.num_computed_tokens,
+            )
+        )
+
+    def _suf_maybe_log(self) -> None:
+        now = time.monotonic()
+        if self._suf_log_s <= 0 or now - self._suf_log_t < self._suf_log_s:
+            return
+        stats, self._suf_stats = self._suf_stats, []
+        span, self._suf_log_t = now - self._suf_log_t, now
+        oldest = max(
+            (
+                now - r.suf_t_enq
+                for q in (self.waiting, self.async_kv_waiting)
+                for r in q
+                if getattr(r, "suf_t_enq", None) is not None
+            ),
+            default=0.0,
+        )
+
+        def pct(vals: list, p: float) -> int:
+            return sorted(vals)[int((len(vals) - 1) * p)] if vals else 0
+
+        waits = [s[0] for s in stats]
+        logger.info(
+            "SUF admission (%.0f s): admitted %d, wait mean %.2f / max %.1f s, "
+            "uncached est p50 %d / p90 %d, at admission p50 %d / p90 %d; "
+            "waiting %d (oldest %.1f s)%s",
+            span,
+            len(stats),
+            sum(waits) / len(waits) if waits else 0.0,
+            max(waits, default=0.0),
+            pct([s[1] for s in stats], 0.5),
+            pct([s[1] for s in stats], 0.9),
+            pct([s[2] for s in stats], 0.5),
+            pct([s[2] for s in stats], 0.9),
+            len(self.waiting) + len(self.async_kv_waiting),
+            oldest,
+            ("; yield retries %d" % self._suf_yield_retries
+             if self.suf_yield_retry_s > 0
+             else "")
+            + ("; aging %.0f cap %.0f bypass %d hard %.0f: promoted %d (max age %.1f s)" % (
+                self.suf_aging,
+                self.suf_age_cap_s,
+                self.suf_small_bypass,
+                self.suf_hard_cap_s,
+                self._suf_n_promoted,
+                self._suf_max_promoted_age,
+            ) if self.suf_age_cap_s > 0 or self.suf_small_bypass or self._suf_ctrl_path
+              else ""),
+        )
+        self._suf_yield_retries = 0
+        self._suf_n_promoted = 0
+        self._suf_max_promoted_age = 0.0
+
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
         async_kv = self.async_kv_waiting
@@ -2969,6 +3556,8 @@ class Scheduler(SchedulerInterface):
         if not self.waiting:
             return async_kv
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
+        if self.suf_enabled:
+            return async_kv if async_head.suf_key < head.suf_key else self.waiting
         if self.policy == SchedulingPolicy.PRIORITY:
             return async_kv if async_head < head else self.waiting
         return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
@@ -3211,6 +3800,8 @@ class Scheduler(SchedulerInterface):
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
+            if request_record_log.enabled():
+                request_record_log.stamp(request, "enq")
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
@@ -3304,11 +3895,14 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if request_record_log.enabled():
+            request_record_log.write(self.parallel_config.data_parallel_rank, request)
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
+        self._kv_load_started.pop(request.request_id, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -3896,10 +4490,13 @@ class Scheduler(SchedulerInterface):
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
+            self._kv_load_started.pop(req_id, None)
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+                if request_record_log.enabled():
+                    request_record_log.stamp(req, "ld1", overwrite=True)
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
@@ -4014,6 +4611,101 @@ class Scheduler(SchedulerInterface):
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
+    def _prestore_preempt_invalid(
+        self, invalid_block_ids: set[int]
+    ) -> tuple[set[str], int]:
+        """glm53/prestore: a same-step host-tier load left blocks unloaded (a lent
+        read failed). Preempt every running request whose blocks include one,
+        dropping its in-flight output (steps scheduled after the load ran on the
+        unloaded KV under PP / async scheduling), and evict the unloaded blocks
+        and every block after them from the prefix cache (their KV was computed
+        on the unloaded KV). The requests recompute; the connector no longer
+        loads them from the tier (their load job is reported failed). Rewinding
+        a running request in place instead (the generic invalid-block path)
+        faulted on the V2 runner under PP. Returns the preempted request ids and
+        the number of blocks evicted."""
+        affected: list[Request] = []
+        to_evict: set[int] = set(invalid_block_ids)
+        for request in self.running:
+            (block_ids,) = self.kv_cache_manager.get_block_ids(request.request_id)
+            first = next(
+                (i for i, b in enumerate(block_ids) if b in invalid_block_ids), None
+            )
+            if first is None:
+                continue
+            affected.append(request)
+            to_evict.update(block_ids[first:])
+        timestamp = time.monotonic()
+        preempted: set[str] = set()
+        for request in affected:
+            self.running.remove(request)
+            self._preempt_request(request, timestamp, drop_stale_output=True)
+            preempted.add(request.request_id)
+        self.kv_cache_manager.evict_blocks(to_evict)
+        return preempted, len(to_evict)
+
+    def _prestore_evict_released(self, invalid_block_ids: set[int]) -> None:
+        """glm53/prestore: a same-step load's blocks enter the prefix cache when
+        they are allocated, and every request that held them since computed
+        blocks on them. A holder released before the failure is seen (preempted
+        or aborted while its steps were in flight) parks its blocks in
+        deferred_frees until those steps are processed. Evict its blocks from
+        the first unloaded one on, and the unloaded blocks themselves, before
+        the drain returns them to the pool: a later prefix hit cannot reach
+        them, and the exclusive tier never demotes them (it demotes allocator
+        evictions only)."""
+        to_evict: set[int] = set(invalid_block_ids)
+        holders = 0
+        for _, blocks in self.deferred_frees:
+            first = next(
+                (i for i, b in enumerate(blocks) if b.block_id in invalid_block_ids),
+                None,
+            )
+            if first is None:
+                continue
+            holders += 1
+            to_evict.update(b.block_id for b in blocks[first:])
+        self.kv_cache_manager.evict_blocks(to_evict)
+        self._prestore_released_hits = (holders, len(to_evict))
+
+    def _expired_kv_loads(
+        self, kv_connector_output: KVConnectorOutput | None
+    ) -> set[str]:
+        """Async KV loads past VLLM_KV_LOAD_TIMEOUT_S, to be failed now.
+
+        finish_requests() keeps a failed load's blocks out of the pool until the
+        connector reports the transfer ended (_aborted_kv_loads).
+        """
+        now = time.monotonic()
+        landing = set(kv_connector_output.finished_recving or ()) if (
+            kv_connector_output is not None
+        ) else set()
+        expired: dict[str, float] = {}
+        for req_id, started in self._kv_load_started.items():
+            if now - started < self._kv_load_timeout_s:
+                continue
+            request = self.requests.get(req_id)
+            if (
+                request is None
+                or request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                or req_id in self.finished_recving_kv_req_ids
+                or req_id in landing
+            ):
+                continue
+            expired[req_id] = now - started
+        if expired:
+            for req_id in expired:
+                del self._kv_load_started[req_id]
+            logger.warning(
+                "KV load watchdog: failing %d request(s) whose KV load has not "
+                "finished after %.0f s (VLLM_KV_LOAD_TIMEOUT_S); their blocks "
+                "stay held until the transfer ends: %s",
+                len(expired),
+                self._kv_load_timeout_s,
+                {req_id: round(age) for req_id, age in expired.items()},
+            )
+        return set(expired)
+
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""
         affected_req_ids: set[str] = set()
@@ -4051,6 +4743,42 @@ class Scheduler(SchedulerInterface):
             )
 
         should_fail = not self.recompute_kv_load_failures
+
+        if self._prestore_on and self.recompute_kv_load_failures:
+            # Running holders: preempted, their in-flight output dropped. Holders
+            # released since: evicted before the drain (_prestore_evict_released).
+            preempted, num_evicted = self._prestore_preempt_invalid(invalid_block_ids)
+            released, num_evicted_released = self._prestore_released_hits
+            self._prestore_released_hits = (0, 0)
+            # Async loads holding an unloaded block (a GPU prefix hit on it) wait
+            # outside the runner: rewound in place and retried, as upstream does.
+            async_failed_req_ids, num_failed_tokens, _ = (
+                self._update_requests_with_invalid_blocks(
+                    (
+                        req
+                        for req in self.kv_holding_waiting
+                        if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                    ),
+                    invalid_block_ids,
+                    num_scheduled_tokens,
+                    evict_blocks=False,
+                )
+            )
+            self.failed_recving_kv_req_ids |= async_failed_req_ids
+            logger.warning(
+                "prestore: KV load failure (%d unloaded block(s)): %d request(s) "
+                "preempted for recompute, %d released holder(s), %d waiting "
+                "request(s) rescheduled (%d tokens); %d + %d block(s) evicted from "
+                "the prefix cache",
+                len(invalid_block_ids),
+                len(preempted),
+                released,
+                len(async_failed_req_ids),
+                num_failed_tokens,
+                num_evicted,
+                num_evicted_released,
+            )
+            return preempted
 
         # handle async KV loads (not cached yet, evict_blocks=False)
         async_load_reqs = (

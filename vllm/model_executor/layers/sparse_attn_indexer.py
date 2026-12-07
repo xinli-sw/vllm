@@ -6,6 +6,8 @@ import math
 from functools import partial
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -33,6 +35,7 @@ from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     select_candidate_blocks as _select_candidate_blocks,
 )
+from vllm.model_executor.kernels.attention.dsa import glm53_indexer
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_chunk,
     fused_mqa_topk_key_scales,
@@ -631,6 +634,10 @@ def sparse_attn_indexer(
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
 ) -> torch.Tensor:
+    # GLM-5.3 pkern2: a new top-k invalidates the union lists of glm53_smla_union.
+    from vllm.models.deepseek_v32.nvidia.ops import glm53_smla_union as _glm53_union
+
+    _glm53_union.bump_topk_version()
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
     attn_metadata = forward_context.attn_metadata
@@ -653,9 +660,15 @@ def sparse_attn_indexer(
         candidate_selection=candidate_blocks is not None,
     )
 
+    # GLM-5.3 dattn: the decode top-k backend of this forward (stock unless
+    # VLLM_GLM53_DATTN selects another one; prefill keeps `topk_backend`).
+    from vllm.model_executor.layers import glm53_dattn
+
+    decode_topk_backend = glm53_dattn.decode_topk_backend(topk_backend)
+
     # DeepSelect ranks BF16 decode logits directly; other top-k backends and
     # the DCP merge read an FP32 copy.
-    fp32_decode_logits = topk_backend != "deep_select" or dcp_world_size != 1
+    fp32_decode_logits = decode_topk_backend != "deep_select" or dcp_world_size != 1
 
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
@@ -663,7 +676,7 @@ def sparse_attn_indexer(
         and current_platform.is_device_capability_family(100)
         and not use_pcp
         and dcp_world_size == 1
-        and topk_backend in ("auto", "persistent")
+        and decode_topk_backend in ("auto", "persistent")
         and topk_tokens in (512, 1024, 2048)
     )
 
@@ -946,14 +959,29 @@ def sparse_attn_indexer(
                 q_slice.shape[0],
                 dense_rows,
             ):
-                fused_mqa_topk_prefill(
+                k_scale_f32 = fused_mqa_topk_key_scales(k_scale)
+                chunk_weights = prefill_weights[row_start:row_end]
+                # GLM-5.3 pkern: VLLM_GLM53_INDEXER picks stock or the
+                # runtime-compiled hybrid indexer per call (A/B toggle).
+                glm53_indexer.prefill(
+                    k_cache_prefix,
                     q_slice,
                     k_quant,
-                    fused_mqa_topk_key_scales(k_scale),
-                    prefill_weights[row_start:row_end],
+                    k_scale_f32,
+                    chunk_weights,
                     cu_seqlen_ks,
                     cu_seqlen_ke,
                     topk_indices,
+                    chunk.max_seqlen_k,
+                    lambda: fused_mqa_topk_prefill(
+                        q_slice,
+                        k_quant,
+                        k_scale_f32,
+                        chunk_weights,
+                        cu_seqlen_ks,
+                        cu_seqlen_ke,
+                        topk_indices,
+                    ),
                 )
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
             else:
@@ -1139,6 +1167,11 @@ def sparse_attn_indexer(
         batch_size = padded_q_quant_decode_tokens.shape[0]
         next_n = padded_q_quant_decode_tokens.shape[1]
         num_padded_tokens = batch_size * next_n
+        # dattn: the configured backend below VLLM_GLM53_DATTN_TOPK_MIN_ROWS rows
+        # (chunk_decode stays off; the step's logits fit unchunked at these sizes).
+        decode_topk_backend = glm53_dattn.rows_topk_backend(
+            decode_topk_backend, topk_backend, num_padded_tokens
+        )
         seq_lens = decode_metadata.seq_lens[:batch_size]
         # seq_lens is always 2D: (B, next_n) for native spec decode, (B, 1)
         # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;
@@ -1148,6 +1181,79 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        # GLM-5.3 #7 (gvrfix): split the decode KEYS over the attention TP group
+        # (each rank scores a quarter of every request's keys; an exact cross-rank
+        # top-2048 select over NVLink); decided at capture for FULL graphs.
+        from vllm.model_executor.layers import glm53_idxsplit, glm53_ksplit
+
+        key_split = getattr(decode_metadata, "key_split", None)
+        if (
+            key_split is not None
+            and next_n == 1
+            and topk_tokens == 2048
+            and not chunk_decode
+            and not needs_padded_path
+            and candidate_blocks is None
+            and dcp_world_size == 1
+            and not current_platform.is_xpu()
+            and glm53_ksplit.min_rows() <= num_padded_tokens <= glm53_ksplit.max_rows()
+            and glm53_idxsplit.layer_eligible(k_cache_prefix)
+            and glm53_ksplit.active()
+        ):
+            glm53_ksplit.key_split_decode_topk(
+                padded_q_quant_cast,
+                padded_q_scale,
+                weights[:num_padded_tokens],
+                kv_cache,
+                key_split,
+                num_padded_tokens,
+                decode_metadata.indices,
+                topk_indices_buffer[:num_padded_tokens, :topk_tokens],
+            )
+            return topk_indices_buffer
+        # GLM-5.3 dattn4: split the decode rows over the attention TP group
+        # (each rank scores a subset of the requests on full rows, then the
+        # selections are all-gathered); decided at capture for FULL graphs.
+
+        tp_split = decode_metadata.tp_split
+        if (
+            tp_split is not None
+            and next_n == 1
+            and not chunk_decode
+            and not needs_padded_path
+            and candidate_blocks is None
+            and dcp_world_size == 1
+            and not current_platform.is_xpu()
+            and num_padded_tokens >= glm53_idxsplit.min_rows()
+            and glm53_idxsplit.layer_eligible(k_cache_prefix)
+            and glm53_idxsplit.active()
+        ):
+            local_rows = glm53_idxsplit.rows_per_rank(
+                num_padded_tokens, tp_split.rows_per_req, tp_split.world
+            )
+            local_backend = glm53_idxsplit.local_topk_backend(
+                glm53_dattn.rows_topk_backend(
+                    glm53_dattn.decode_topk_backend(topk_backend),
+                    topk_backend,
+                    local_rows,
+                ),
+                topk_backend,
+            )
+            glm53_idxsplit.split_decode_topk(
+                padded_q_quant_cast,
+                padded_q_scale,
+                weights[:num_padded_tokens],
+                kv_cache,
+                tp_split,
+                num_padded_tokens,
+                max_model_len,
+                logits_dtype,
+                local_backend,
+                topk_tokens,
+                attn_metadata_narrowed.max_seq_len,
+                topk_indices_buffer[:num_padded_tokens, :topk_tokens],
+            )
+            return topk_indices_buffer
         if chunk_decode:
             assert decode_metadata.indices is not None
             assert decode_metadata.global_seq_lens is None
@@ -1174,7 +1280,7 @@ def sparse_attn_indexer(
                         decode_metadata,
                         max_model_len,
                         attn_metadata_narrowed.max_seq_len,
-                        topk_backend,
+                        decode_topk_backend,
                         topk_tokens,
                         topk_indices_buffer,
                         candidate_blocks,
@@ -1221,7 +1327,7 @@ def sparse_attn_indexer(
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
             # one context length per row.
             if dcp_world_size != 1 or not get_indexer_topk(
-                topk_backend
+                decode_topk_backend
             ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
@@ -1245,7 +1351,7 @@ def sparse_attn_indexer(
                     row_repeat,
                     score_dtype=(
                         torch.float32
-                        if topk_backend in ("auto", "cooperative", "persistent")
+                        if decode_topk_backend in ("auto", "cooperative", "persistent")
                         else None
                     ),
                 )
@@ -1262,7 +1368,7 @@ def sparse_attn_indexer(
 
         # The backend comes from the layer (config is only readable at model
         # construction); dispatchers are cached per backend.
-        get_indexer_topk(topk_backend)(
+        get_indexer_topk(decode_topk_backend)(
             logits,
             seq_lens,
             next_n,
@@ -1406,6 +1512,19 @@ class SparseAttnIndexer(CustomOp):
         parallel_config = vllm_config.parallel_config
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
         get_indexer_topk(self.topk_backend)
+        from vllm.model_executor.layers import glm53_dattn
+
+        if glm53_dattn.enabled():
+            glm53_dattn.register_ab()
+            # Construct the dattn decode selector now (it reads the config).
+            with glm53_dattn.forced_active():
+                get_indexer_topk(glm53_dattn.decode_topk_backend(self.topk_backend))
+        if os.environ.get("VLLM_GLM53_GVRFIX_R2", "0").strip().lower() == "ab":
+            # htd: gvrfix's R = 2 SPLIT form at 33-74 decode rows, lock-step A/B feature
+            # (registered before CUDA-graph capture so the target graphs are captured per arm).
+            from vllm.model_executor.layers.glm53_gvrfix.host import register_ab as _gvrfix_r2_ab
+
+            _gvrfix_r2_ab()
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]

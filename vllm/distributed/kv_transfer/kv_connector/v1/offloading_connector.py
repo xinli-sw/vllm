@@ -120,10 +120,28 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
-        self.connector_worker.start_kv_transfers(self._connector_metadata)
+        # prestore D8: per-layer waits need the attention layers' hooks, which
+        # run only in a real (piecewise / eager) forward with attn metadata.
+        from vllm.config import CUDAGraphMode
+
+        layered_ok = bool(
+            forward_context is not None
+            and getattr(forward_context, "attn_metadata", None)
+            and getattr(forward_context, "cudagraph_runtime_mode", None)
+            != CUDAGraphMode.FULL
+        )
+        self.connector_worker.start_kv_transfers(
+            self._connector_metadata, layered_ok=layered_ok
+        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        pass
+        if self.connector_worker is not None:
+            self.connector_worker.wait_for_layer_load(layer_name)
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        if self.connector_worker is None:
+            return set()
+        return self.connector_worker.get_block_ids_with_load_errors()
 
     def save_kv_layer(
         self,
@@ -161,6 +179,21 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
+
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        # The exclusive host tier demotes the blocks the GPU allocator evicts.
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+
+    def probe_num_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int:
+        """Side-effect-free tier hit estimate for admission ordering (glm53/suf)."""
+        if self.connector_scheduler is None:
+            return 0
+        return self.connector_scheduler.probe_num_matched_tokens(
+            request, num_computed_tokens
+        )
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int

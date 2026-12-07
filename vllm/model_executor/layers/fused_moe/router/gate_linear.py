@@ -294,6 +294,15 @@ class GateLinear(ReplicatedLinear):
             )
             self._register_ll_fp32w_warmup()
 
+    def _ll_bf16_max_tokens(self) -> int:
+        # A model table may extend tier 1 to more tokens for its router shape
+        # (`decode_ll_bf16_max_tokens` = (max tokens, is-active callable), e.g.
+        # GLM-5.3 decode on GB300; see glm53_decode_gemm.py).
+        ext = getattr(self, "decode_ll_bf16_max_tokens", None)
+        if ext is not None and ext[1]():
+            return ext[0]
+        return self.LL_BF16_MAX_TOKENS
+
     def _return(
         self, output: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
@@ -306,7 +315,7 @@ class GateLinear(ReplicatedLinear):
         # any dims w/ K divisible by 8)
         if (
             self.allow_ll_bf16_gemm
-            and x.shape[0] <= self.LL_BF16_MAX_TOKENS
+            and x.shape[0] <= self._ll_bf16_max_tokens()
             and x.dtype == torch.bfloat16
         ):
             from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (

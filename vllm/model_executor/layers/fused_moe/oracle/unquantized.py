@@ -329,7 +329,24 @@ def select_unquantized_moe_backend(
         ):
             requested_backend = UnquantizedMoeBackend.BATCHED_TRITON
 
-        return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
+        # glm53/pidx: an unquantized MoE layer of a quantized model (e.g. the
+        # BF16 MTP draft layer of GLM-5.3-NVFP4, kept BF16 as shipped) falls
+        # back to the auto order when the backend requested for the quantized
+        # layers cannot run it (FlashInfer CuTeDSL is SM90-only for BF16). Such
+        # deployments raised here before, so no working configuration changes.
+        if requested_backend == UnquantizedMoeBackend.FLASHINFER_CUTEDSL:
+            kernel_cls, rejected = oracle.try_backend(requested_backend)
+            if kernel_cls is not None:
+                return requested_backend, kernel_cls
+            logger.warning_once(
+                "moe_backend='%s' cannot run this unquantized MoE layer (%s); "
+                "falling back to the auto order: %s.",
+                runner_backend,
+                rejected[-1][1] if rejected else "unsupported",
+                ", ".join(b.value for b in AVAILABLE_BACKENDS),
+            )
+        else:
+            return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
 
     # Handle explicit AITER FP8 configuration.
     if envs.is_set("VLLM_ROCM_USE_AITER") or envs.is_set("VLLM_ROCM_USE_AITER_MOE"):

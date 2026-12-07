@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 import functools
+import os
 import threading
 import time
 from collections import deque
@@ -29,12 +30,17 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
+from vllm.v1.kv_offload.cpu.lend import RemoteChunkTransport
+from vllm.v1.kv_offload.cpu.lend_staging import LendStaging, LendStagingConfig
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
     swap_blocks_batch,
 )
-from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
+from vllm.v1.kv_offload.pointer_utils import (
+    iter_pointer_groups,
+    slice_device_pointers,
+)
 
 logger = init_logger(__name__)
 
@@ -50,6 +56,23 @@ def _clear_pending_device_error() -> None:
 
 
 def _select_swap_blocks_fn(
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]],
+    gpu_to_cpu: bool,
+    host_memory_is_pinned: bool = True,
+):
+    """Resolve the swap_blocks function for a handler at init time
+    (glm53/ppipe: wrapped by the one-launch copy kernel switch when
+    VLLM_PPIPE_SWAP / VLLM_PPIPE_CTRL is set; unchanged otherwise)."""
+    from vllm.v1.kv_offload.cpu import ppipe_swap
+
+    base_fn = _select_swap_blocks_fn_stock(
+        layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
+    )
+    page_sizes = [r.page_size_bytes for g in layer_refs_per_group for r in g]
+    return ppipe_swap.wrap(base_fn, gpu_to_cpu, host_memory_is_pinned, page_sizes)
+
+
+def _select_swap_blocks_fn_stock(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     gpu_to_cpu: bool,
     host_memory_is_pinned: bool = True,
@@ -375,6 +398,8 @@ class SingleDirectionOffloadingHandler:
 
         # job_id -> event
         self._transfer_events: dict[int, torch.Event] = {}
+        # job_id -> [(model layer index, event after its copies)] (prestore D8)
+        self._layer_events: dict[int, list[tuple[int, torch.Event]]] = {}
         # queue of transfers (job_id, stream, event)
         self._transfers: deque[Transfer] = deque()
         # list of CUDA streams available for re-use
@@ -563,7 +588,12 @@ class SingleDirectionOffloadingHandler:
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        ref_layers: list[list[int]] | None = None,
     ) -> bool:
+        """ref_layers (glm53/prestore D8, direct layout only): the model layer
+        index of every (group, ref); the copies are then issued layer by layer
+        (ascending) with one event recorded after each layer, kept in
+        layer_events(job_id), so a step's kernels can wait per layer."""
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
@@ -589,10 +619,18 @@ class SingleDirectionOffloadingHandler:
         cpu_offset = 0
         op_idx = 0
         num_transfer_bytes = 0
+        layered = ref_layers is not None and self._canonical_copy_plans is None
+        layer_ranges: dict[int, list[tuple[int, int]]] = {}
         for g in iter_pointer_groups(device_ptrs, self.blocks_per_chunk):
             cpu_end_offset = cpu_offset + g.n_chunks
             assert cpu_end_offset <= num_cpu_blocks
 
+            if layered:
+                # Direct layout: ref d of the group fills group_size ops in a row.
+                g_start = op_idx
+                for d, layer in enumerate(ref_layers[g.group_idx]):
+                    a = g_start + d * g.group_size
+                    layer_ranges.setdefault(layer, []).append((a, a + g.group_size))
             op_idx, group_bytes = self._fill_group_ops(
                 g.group_idx,
                 device_ptrs=device_ptrs,
@@ -652,7 +690,22 @@ class SingleDirectionOffloadingHandler:
         try:
             with current_platform.stream(stream):
                 start_event.record(stream)
-                if op_idx > 0:
+                if op_idx > 0 and layered and layer_ranges:
+                    events: list[tuple[int, torch.Event]] = []
+                    for layer in sorted(layer_ranges):
+                        for a, b in layer_ranges[layer]:
+                            if b > a:
+                                self._swap_blocks_batch(
+                                    src[a:b],
+                                    dst[a:b],
+                                    sizes[a:b],
+                                    is_src_access_order_any=is_src_access_order_any,
+                                )
+                        ev = torch.Event()
+                        ev.record(stream)
+                        events.append((layer, ev))
+                    self._layer_events[job_id] = events
+                elif op_idx > 0:
                     self._swap_blocks_batch(
                         src,
                         dst,
@@ -723,11 +776,13 @@ class SingleDirectionOffloadingHandler:
                 )
                 self._transfers.popleft()
                 self._transfer_events.pop(transfer.job_id, None)
+                self._layer_events.pop(transfer.job_id, None)
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
 
             self._transfers.popleft()
             self._transfer_events.pop(transfer.job_id, None)
+            self._layer_events.pop(transfer.job_id, None)
             if transfer.failed:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
@@ -828,8 +883,21 @@ class CPUOffloadingWorker(OffloadingWorker):
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
+        remote: "Callable[[], RemoteChunkTransport] | None" = None,
+        num_staging_rows: int = 0,
+        lend_config: LendStagingConfig | None = None,
+        lend_name: str = "lend",
     ):
-        """defer_host_setup leaves pre-faulting and pinning mmap_region to
+        """remote (lend) serves the chunk ids past num_cpu_chunks: this worker's
+        slot of those chunks lives in lenders' memory. They move in two hops:
+        the copy handlers between GPU blocks and staging rows of mmap_region
+        (rows [num_cpu_chunks, num_cpu_chunks + num_staging_rows)), and NIXL
+        between the staging rows and the lenders (DRAM only). remote is a
+        factory, called once the region is pinned: UCX pins the host memory it
+        registers (cudaHostRegister), which would make the region's own pinning
+        fail and leave it pageable.
+
+        defer_host_setup leaves pre-faulting and pinning mmap_region to
         start_deferred_setup(); prefault_shard is then the share this worker
         pre-faults first, and pin_pace paces its pinning (see pin_mmap_region)."""
         assert not canonical_layout or mmap_region is not None
@@ -906,6 +974,57 @@ class CPUOffloadingWorker(OffloadingWorker):
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
 
+        # Lend: chunk ids >= num_cpu_chunks are remote (see cpu/lend.py); their
+        # data passes through staging rows of the host region (rows
+        # [num_cpu_chunks, num_cpu_chunks + num_staging_rows)), scheduled by
+        # LendStaging (cpu/lend_staging.py): pieces, a FIFO queue for loads and
+        # bounded host waits for stores, so no job fails for want of rows.
+        self._remote: RemoteChunkTransport | None = None
+        self._remote_factory = remote
+        self._lend_enabled = remote is not None
+        self._num_local_chunks = num_cpu_chunks
+        assert remote is None or (mmap_region is not None and num_staging_rows > 0)
+        # Results of lend jobs that failed at submit and of non-lend jobs the
+        # lend scheduler polled from the handlers; the next get_finished
+        # reports them.
+        self._lend_results: list[TransferResult] = []
+        self._staging: LendStaging | None = None
+        # glm53/prestore: same-step load job id -> the prefetches whose staging
+        # rows it copies (freed when its copy is done); retry prefetch ids count
+        # down from -1 (the scheduler's ids are >= 0).
+        self._pf_copy_jobs: dict[int, list[int]] = {}
+        self._pf_consumed: list[int] = []
+        self._prestore_wait_s = float(os.environ.get("VLLM_PRESTORE_WAIT_S", "5"))
+        # Same-step load job id -> positions (into its blocks) whose lent chunks
+        # could not be read: the connector reports their GPU blocks as load
+        # errors, and the scheduler recomputes them (as for any failed load).
+        self._load_errors: dict[int, np.ndarray] = {}
+        # Fault injection for the graceful path's gate: every Nth consumed
+        # prefetch on this worker is treated as failed (0 = off).
+        self._pf_fault_every = int(os.environ.get("VLLM_PRESTORE_FAULT_EVERY", "0"))
+        self._pf_consume_count = 0
+        if self._lend_enabled:
+            self._staging = LendStaging(
+                num_rows=num_staging_rows,
+                staging_chunk_base=num_cpu_chunks,
+                config=lend_config or LendStagingConfig(),
+                issue_copy=self._lend_issue_copy,
+                issue_rdma=self._lend_issue_rdma,
+                poll_copies=self._lend_poll_copies,
+                poll_rdma=self._lend_poll_rdma,
+                name=lend_name,
+            )
+        if self._lend_enabled and not self._defer_host_setup:
+            self._attach_remote()
+
+    def _attach_remote(self) -> None:
+        """Create the lend transport (after the host region is pinned)."""
+        try:
+            self._remote = self._remote_factory()
+        except Exception:
+            logger.exception("lend: transport setup failed; remote chunks stay unavailable")
+            self._remote = None
+
     def start_deferred_setup(self) -> None:
         if self._defer_host_setup and self._setup_thread is None:
             self._setup_thread = threading.Thread(
@@ -945,6 +1064,8 @@ class CPUOffloadingWorker(OffloadingWorker):
                             "offloading stays off"
                         )
                     return
+            if self._lend_enabled:
+                self._attach_remote()
         except Exception:
             logger.exception("CPU offload setup failed; offloading stays off")
             return
@@ -960,6 +1081,10 @@ class CPUOffloadingWorker(OffloadingWorker):
     ) -> bool:
         """Async GPU -> CPU."""
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
+        if self._lend_enabled and self._lend_submit(
+            job_id, device_ptrs, dst_spec, self._store_handler, is_store=True
+        ):
+            return True
         return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
 
     def submit_load(
@@ -968,23 +1093,299 @@ class CPUOffloadingWorker(OffloadingWorker):
         src_spec: LoadStoreSpec,
         device_ptrs: DevicePointers,
         expedited: bool = False,
+        prefetch_ids: Sequence[int] | None = None,
+        ref_layers: list[list[int]] | None = None,
     ) -> bool:
-        """Async CPU -> GPU."""
+        """Async CPU -> GPU.
+
+        prefetch_ids (glm53/prestore): the job's remote chunks were READ into
+        staging rows by these prefetches (submit_prefetch, an earlier step); the
+        job then copies local chunks and those rows in one transfer, and the
+        rows are freed once it is done."""
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, device_ptrs, src_spec)
+        if prefetch_ids:
+            return self._submit_prefetched_load(
+                job_id, src_spec, device_ptrs, handler, prefetch_ids, ref_layers
+            )
+        if self._lend_enabled and self._lend_submit(
+            job_id, device_ptrs, src_spec, handler, is_store=False
+        ):
+            return True
+        return handler.transfer_async(
+            job_id, device_ptrs, src_spec, ref_layers=ref_layers
+        )
 
-    def get_finished(self) -> list[TransferResult]:
-        return (
+    # ------------------------------------------------------------------
+    # glm53/prestore: lent chunks prefetched one step before a same-step load
+    # ------------------------------------------------------------------
+
+    def submit_prefetch(self, pf_id: int, remote_ids: Sequence[int]) -> None:
+        """Start READing remote chunks into staging rows (held until the load
+        that consumes them has copied them, or until release_prefetch)."""
+        if self._staging is None:
+            # No lend: the scheduler never prefetches; a consume would fail.
+            return
+        self._staging.submit_prefetch(pf_id, np.asarray(remote_ids, dtype=np.int64))
+
+    def release_prefetch(self, pf_id: int) -> None:
+        if self._staging is not None:
+            self._staging.release_prefetch(pf_id)
+
+    def _consume_prefetches(
+        self, prefetch_ids: Sequence[int], remote_ids: np.ndarray
+    ) -> dict[int, int]:
+        """{remote chunk id: staging chunk id} for the remote_ids that were
+        staged, waiting (bounded by VLLM_PRESTORE_WAIT_S) for READs still in
+        flight. A prefetch that failed or timed out is released and its chunks
+        are left out: the caller reports their blocks as load errors and the
+        scheduler recomputes them, as for any failed load."""
+        assert self._staging is not None, "prestore: prefetch without lend"
+        staged: dict[int, int] = {}
+        for pf_id in prefetch_ids:
+            self._pf_consume_count += 1
+            if (
+                self._pf_fault_every > 0
+                and self._pf_consume_count % self._pf_fault_every == 0
+            ):
+                # Fault injection: as if the READ had failed.
+                self._staging.release_prefetch(pf_id)
+                logger.warning("prestore: prefetch %d failed (injected)", pf_id)
+                continue
+            got = self._staging.consume_prefetch(pf_id, self._prestore_wait_s)
+            if got is None:
+                logger.warning(
+                    "prestore: prefetch %d failed or timed out; its chunks are "
+                    "recomputed",
+                    pf_id,
+                )
+                continue
+            staged.update(got)
+            self._pf_consumed.append(pf_id)
+        return staged
+
+    def _submit_prefetched_load(
+        self,
+        job_id: int,
+        src_spec: BlockIDsLoadStoreSpec,
+        device_ptrs: DevicePointers,
+        handler: "SingleDirectionOffloadingHandler",
+        prefetch_ids: Sequence[int],
+        ref_layers: list[list[int]] | None = None,
+    ) -> bool:
+        ids = np.asarray(src_spec.block_ids, dtype=np.int64)
+        remote = ids >= self._num_local_chunks
+        self._pf_consumed = []
+        if remote.any():
+            staged = self._consume_prefetches(prefetch_ids, ids[remote])
+            remote_pos = np.flatnonzero(remote)
+            ok = np.array([int(c) in staged for c in ids[remote_pos].tolist()], dtype=bool)
+            ids = ids.copy()
+            ids[remote_pos[ok]] = [staged[int(c)] for c in ids[remote_pos[ok]].tolist()]
+            failed = remote_pos[~ok]
+            if len(failed):
+                # Leave the unread chunks out of the copy; their blocks are
+                # reported as load errors (recomputed by the scheduler).
+                self._load_errors[job_id] = failed
+                keep = np.setdiff1d(np.arange(len(ids)), failed)
+                device_ptrs = slice_device_pointers(device_ptrs, keep)
+                ids = ids[keep]
+                if ref_layers is not None and len(keep) == 0:
+                    ref_layers = None
+        else:
+            # Nothing remote any more (the hit shrank): drop the prefetches.
+            for pf_id in prefetch_ids:
+                self.release_prefetch(pf_id)
+        if self._pf_consumed:
+            self._pf_copy_jobs[job_id] = list(self._pf_consumed)
+            self._pf_consumed = []
+        # Local chunks and staging rows are rows of the same host region, so
+        # one transfer moves them all (no lend hop left).
+        return handler.transfer_async(
+            job_id, device_ptrs, type(src_spec)(ids.tolist()), ref_layers=ref_layers
+        )
+
+    def take_load_errors(self) -> dict[int, np.ndarray]:
+        """Same-step load job id -> positions of its blocks left unloaded."""
+        out, self._load_errors = self._load_errors, {}
+        return out
+
+    def stream_wait_loads(
+        self, job_ids: set[int], first_layer_only: bool = False
+    ) -> None:
+        """The current stream waits for the expedited loads of job_ids (the
+        same-step loads): the step's kernels read their KV after the copies,
+        with no host wait. Lend jobs (remote chunks not prefetched) are not
+        stream-ordered; they are host-waited as before. first_layer_only
+        (prestore D8): a job copied layer by layer is waited up to its first
+        layer only; wait_load_layer() waits for the others as the forward
+        reaches them."""
+        current = current_platform.current_stream()
+        handler = self._expedited_load_handler
+        events = handler._transfer_events
+        host_wait: set[int] = set()
+        for job_id in job_ids:
+            if self._staging is not None and self._staging.has_job(job_id):
+                host_wait.add(job_id)
+                continue
+            layered = handler._layer_events.get(job_id) if first_layer_only else None
+            event = layered[0][1] if layered else events.get(job_id)
+            if event is not None:
+                current.wait_event(event)
+        if host_wait:
+            self.wait(host_wait)
+
+    def wait_load_layer(self, job_ids: set[int], layer: int) -> None:
+        """prestore D8: the current stream waits for each layered same-step
+        load up to the first copied layer after `layer` (the next layer's
+        indexer reads its cache before that layer's attention hook), or for
+        the whole job when no later layer is left."""
+        current = current_platform.current_stream()
+        handler = self._expedited_load_handler
+        for job_id in job_ids:
+            layered = handler._layer_events.get(job_id)
+            event = None
+            if layered:
+                event = next((ev for lay, ev in layered if lay > layer), None)
+            if event is None:
+                event = handler._transfer_events.get(job_id)
+            if event is not None:
+                current.wait_event(event)
+
+    def _lend_submit(
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        cpu_spec: BlockIDsLoadStoreSpec,
+        handler: "SingleDirectionOffloadingHandler",
+        is_store: bool,
+    ) -> bool:
+        """Take over a job that touches remote chunks; False if it has none.
+
+        Its local chunks copy as usual; its remote chunks move in pieces
+        through staging rows of the host region (see LendStaging): a store
+        copies GPU -> rows and WRITEs the rows to the lenders, a load READs the
+        lenders into rows and copies rows -> GPU. The job is reported once
+        every piece is done. Loads wait for rows instead of failing; stores
+        wait a bounded time, then are dropped (not kept)."""
+        ids = np.asarray(cpu_spec.block_ids, dtype=np.int64)
+        remote_mask = ids >= self._num_local_chunks
+        if not remote_mask.any():
+            return False
+        if self._remote is None or self._staging is None:
+            self._lend_results.append(TransferResult(job_id=job_id, success=False))
+            return True
+        ctx = (handler, device_ptrs, type(cpu_spec))
+        if is_store:
+            self._staging.submit_store(job_id, ctx, ids, remote_mask)
+        else:
+            self._staging.submit_load(job_id, ctx, ids, remote_mask)
+        return True
+
+    def _lend_issue_copy(
+        self, pid: int, ctx, positions: np.ndarray, chunk_ids: np.ndarray
+    ) -> bool:
+        """Copy hop of one piece: the job's blocks at positions <-> chunk_ids
+        (local chunks or staging rows), under the piece's own transfer id."""
+        handler, device_ptrs, spec_cls = ctx
+        return handler.transfer_async(
+            pid,
+            slice_device_pointers(device_ptrs, positions),
+            spec_cls(chunk_ids.tolist()),
+        )
+
+    def _lend_issue_rdma(
+        self, pid: int, is_store: bool, rows: np.ndarray, remote_rows: np.ndarray
+    ) -> None:
+        assert self._remote is not None
+        self._remote.submit(pid, is_store, rows, remote_rows)
+
+    def _lend_poll_copies(self) -> list[tuple[int, bool, int]]:
+        """Finished copies of lend pieces (negative transfer ids); every other
+        finished job is kept for the next get_finished."""
+        out: list[tuple[int, bool, int]] = []
+        for r in (
             self._store_handler.get_finished()
             + self._load_handler.get_finished()
             + self._expedited_load_handler.get_finished()
-        )
+        ):
+            if r.job_id < 0:
+                out.append((r.job_id, r.success, r.transfer_size or 0))
+            else:
+                self._lend_results.append(r)
+                # prestore: the load that read prefetched rows is done with them.
+                for pf_id in self._pf_copy_jobs.pop(r.job_id, ()):
+                    assert self._staging is not None
+                    self._staging.free_prefetch(pf_id)
+        return out
+
+    def _lend_poll_rdma(self, timeout_s: float) -> list[tuple[int, bool, bool]]:
+        if self._remote is None:
+            return []
+        return [
+            (pid, ok, timed_out)
+            for pid, ok, _nbytes, _secs, timed_out in self._remote.poll(timeout_s)
+        ]
+
+    def _lend_take_results(self) -> list[TransferResult]:
+        assert self._staging is not None
+        out = self._lend_results
+        self._lend_results = []
+        for job_id, ok, nbytes, seconds in self._staging.take_results():
+            out.append(
+                TransferResult(
+                    job_id=job_id,
+                    success=ok,
+                    transfer_size=nbytes or None,
+                    transfer_time=seconds,
+                )
+            )
+        return out
+
+    def get_finished(self) -> list[TransferResult]:
+        if self._staging is None:
+            return (
+                self._store_handler.get_finished()
+                + self._load_handler.get_finished()
+                + self._expedited_load_handler.get_finished()
+            )
+        # Polls the handlers (lend pieces advance, other jobs are collected)
+        # and the NIXL hops, then starts queued pieces.
+        self._staging.progress()
+        return self._lend_take_results()
 
     def wait(self, job_ids: set[int]) -> None:
+        """Block until the copies of job_ids are done. A lend store is safe once
+        its copy hops are done (the data is in host staging rows; its NIXL
+        WRITEs finish later); a lend load waits for all of its pieces."""
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
+        if self._staging is None:
+            return
+        if not self._staging.wait(job_ids, timeout_s=120.0):
+            logger.error("lend: wait for jobs %s timed out", sorted(job_ids))
+
+    def stream_wait(self, job_ids: set[int]) -> None:
+        """The current stream waits for the stores (GPU -> CPU) of job_ids.
+
+        Used by the exclusive tier: a demoted block is reused by this step, so
+        the step's kernels must not overwrite it before its copy has read it.
+        Lend stores copy into host staging rows with the same handler, so their
+        GPU reads are stream-ordered too (the NIXL WRITE reads host memory).
+        """
+        current = current_platform.current_stream()
+        events = self._store_handler._transfer_events
+        for job_id in job_ids:
+            event = events.get(job_id)
+            if event is not None:
+                current.wait_event(event)
+            if self._staging is not None and self._staging.has_job(job_id):
+                # A lend store copies under one transfer id per piece.
+                for pid in self._staging.copy_pids(job_id):
+                    event = events.get(pid)
+                    if event is not None:
+                        current.wait_event(event)
 
     def shutdown(self) -> None:
         # The region must outlive the setup thread that touches it.

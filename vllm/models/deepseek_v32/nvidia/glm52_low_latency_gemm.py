@@ -33,6 +33,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, zip_inputs
 from vllm.platforms import current_platform
 
+from . import glm53_decode_gemm
+
 Backend = Literal["cute", "dsv3_fused_a", "fi_warp_splitk"]
 # Warp split-K tactic, as `WarpSplitKTactic` fields: (output_tile, token_tile,
 # k_tile, stages, b_loader_warps).
@@ -529,9 +531,16 @@ def build_glm52_plan(
 
 
 class GLM52LowLatencyLinearMethod(UnquantizedLinearMethod):
-    def __init__(self, plan: dict[int, ResolvedCall]) -> None:
+    def __init__(
+        self,
+        plan: dict[int, ResolvedCall] | None,
+        decode_plan: dict[int, glm53_decode_gemm.Entry] | None = None,
+    ) -> None:
         super().__init__()
         self._plan = plan
+        # GLM-5.3 GB300 decode rows (glm53_decode_gemm), used for the token
+        # counts the GLM-5.2 plan does not cover.
+        self._decode_plan = decode_plan
 
     def apply(
         self,
@@ -540,7 +549,17 @@ class GLM52LowLatencyLinearMethod(UnquantizedLinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if bias is None:
-            output = run_glm52_plan(self._plan, x, layer.weight)
+            output = None
+            # The padded o_proj copy (VLLM_GLM53_PAD_WEIGHTS=ab, arm 1) or layer.weight.
+            w = glm53_decode_gemm.decode_weight(layer)
+            if self._decode_plan is not None and glm53_decode_gemm.prefer_over_glm52(
+                w, x.shape[0]
+            ):
+                output = glm53_decode_gemm.run(self._decode_plan, x, w)
+            if output is None:
+                output = run_glm52_plan(self._plan, x, w)
+            if output is None:
+                output = glm53_decode_gemm.run(self._decode_plan, x, w)
             if output is not None:
                 return output
         return super().apply(layer, x, bias)
@@ -567,10 +586,15 @@ def enable_glm52_low_latency_gemm(
         if weight is None or weight.dim() != 2 or weight.dtype != torch.bfloat16:
             continue
         spec = table.get(tuple(weight.shape))
-        if spec is None:
+        decode_plan = glm53_decode_gemm.build_plan(weight)
+        if spec is None and decode_plan is None:
             continue
-        child.quant_method = GLM52LowLatencyLinearMethod(spec.build_plan())
-        planned.add(spec)
+        child.quant_method = GLM52LowLatencyLinearMethod(
+            spec.build_plan() if spec is not None else None, decode_plan
+        )
+        if spec is not None:
+            planned.add(spec)
 
     for spec in planned:
         _request_warmup(dtype, spec)
+    glm53_decode_gemm.enable_router(module)

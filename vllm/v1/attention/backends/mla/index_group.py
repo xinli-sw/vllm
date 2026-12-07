@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,6 +11,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import max_decode_query_len
@@ -21,6 +23,117 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+
+logger = init_logger(__name__)
+
+
+def _pglue_remap_on(num_tokens: int) -> bool:
+    raw = os.environ.get("VLLM_GLM53_PGLUE", "")
+    if not raw or raw == "0":
+        return False
+    from vllm.models.deepseek_v32.nvidia.ops import glm53_pglue
+
+    return glm53_pglue.on("remap", num_tokens)
+
+
+class _LargeRemapState:
+    """pkern3 R1: one device-wide [rows, width] physical top-k buffer (+ valid counts) for prefill rows, owned by the
+    index group that converted into it this step. A group's layer 0 runs first in every step and either converts
+    (item on) or invalidates (item off), so a later layer never reuses an earlier step's conversion."""
+
+    __slots__ = ("buf", "cnt", "owner", "conversions", "reuses")
+
+    def __init__(self) -> None:
+        self.buf: torch.Tensor | None = None
+        self.cnt: torch.Tensor | None = None
+        self.owner: tuple | None = None
+        self.conversions = 0
+        self.reuses = 0
+
+
+_large_remap_states: dict[torch.device, _LargeRemapState] = {}
+
+
+def _large_remap_invalidate(device: torch.device) -> None:
+    st = _large_remap_states.get(device)
+    if st is not None:
+        st.owner = None
+
+
+def _large_remap(
+    group: "SparseMLAIndexGroup",
+    layer_index: int,
+    logical_topk_indices: torch.Tensor,
+    req_id_per_token: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    *,
+    block_stride_rows: int | None,
+    return_valid_counts: bool,
+    idx_mapping: torch.Tensor | None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    """Convert at the group's layer 0, reuse at its other layers. None: this layer converts itself (stock), e.g. a
+    later layer of a group that did not convert this step or whose inputs differ."""
+    n, width = logical_topk_indices.shape
+    dev = logical_topk_indices.device
+    key = (
+        id(group),
+        n,
+        width,
+        block_size,
+        block_stride_rows,
+        logical_topk_indices.data_ptr(),
+        req_id_per_token.data_ptr(),
+        block_table.data_ptr(),
+        tuple(block_table.shape),
+        tuple(block_table.stride()),
+        0 if idx_mapping is None else idx_mapping.data_ptr(),
+    )
+    st = _large_remap_states.get(dev)
+    if layer_index != 0:
+        if st is None or st.owner != key:
+            return None
+        st.reuses += 1
+    else:
+        if st is None:
+            st = _large_remap_states[dev] = _LargeRemapState()
+        st.owner = None
+        rows = max(n, group.logical_topk_indices.shape[0])
+        if (
+            st.buf is None
+            or st.buf.shape[0] < n
+            or st.buf.shape[1] != width
+            or st.buf.dtype != logical_topk_indices.dtype
+        ):
+            st.buf = torch.empty((rows, width), dtype=logical_topk_indices.dtype, device=dev)
+            st.cnt = torch.empty((rows,), dtype=torch.int32, device=dev)
+        assert st.cnt is not None
+        triton_convert_req_index_to_global_index(
+            req_id_per_token,
+            block_table,
+            logical_topk_indices,
+            BLOCK_SIZE=block_size,
+            BLOCK_STRIDE_ROWS=block_stride_rows,
+            NUM_TOPK_TOKENS=width,
+            return_valid_counts=True,
+            out=st.buf[:n],
+            valid_counts_out=st.cnt[:n],
+            idx_mapping=idx_mapping,
+        )
+        st.owner = key
+        st.conversions += 1
+        if st.conversions == 1 or st.conversions % 20000 == 0:
+            logger.info(
+                "pglue remap: top-k converted once per index group for prefill rows "
+                "(%d conversions, %d reuses so far; this call %d rows)",
+                st.conversions,
+                st.reuses,
+                n,
+            )
+    assert st.buf is not None and st.cnt is not None
+    if return_valid_counts:
+        return st.buf[:n], st.cnt[:n]
+    return st.buf[:n]
 
 
 @dataclass
@@ -119,6 +232,24 @@ class SparseMLAIndexGroup:
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens = logical_topk_indices.shape[0]
         if num_tokens > self.physical_topk_indices.shape[0]:
+            # GLM-5.3 pkern3 R1 (VLLM_GLM53_PGLUE remap): prefill rows exceed the group workspace (decode rows
+            # only), so stock converts per layer; convert once per group instead (same function, same inputs).
+            if _pglue_remap_on(num_tokens):
+                res = _large_remap(
+                    self,
+                    layer_index,
+                    logical_topk_indices,
+                    req_id_per_token,
+                    block_table,
+                    block_size,
+                    block_stride_rows=block_stride_rows,
+                    return_valid_counts=return_valid_counts,
+                    idx_mapping=idx_mapping,
+                )
+                if res is not None:
+                    return res
+            elif layer_index == 0:
+                _large_remap_invalidate(logical_topk_indices.device)
             return triton_convert_req_index_to_global_index(
                 req_id_per_token,
                 block_table,

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
@@ -132,6 +132,33 @@ class CachePolicy(ABC):
 
         Ghost lists and adaptive state are also reset.
         """
+
+    def touch(self, keys: Iterable[OffloadKey]) -> None:
+        """Make resident keys the most recently used, in the given order.
+
+        Used by the exclusive tier when the GPU demotes a chunk the host
+        still holds. Policies that cannot reorder raise NotImplementedError.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support touch()")
+
+    def deprioritize(self, keys: Iterable[OffloadKey]) -> None:
+        """Make resident keys the next to be evicted, before any other chunk.
+
+        Used by the exclusive tier when a chunk is promoted back to the GPU:
+        the host copy is then redundant and is reclaimed first.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support deprioritize()"
+        )
+
+    def set_segment_hint(self, protected_keys: Collection[OffloadKey] | None) -> None:
+        """Keys to treat as protected by the next insert()/touch() calls.
+
+        Used by the exclusive tier's demotions for segmented policies (SLRU):
+        the connector knows which GPU blocks belonged to requests that continued
+        a cached prefix. None clears the hint. Other policies ignore it.
+        """
+        return
 
     def mark_evictable(self, key: OffloadKey) -> None:
         """Called when a chunk's ref_cnt transitions to 0."""

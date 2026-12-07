@@ -438,6 +438,22 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     quant_cfg = model_config.model_arch_config.quantization_config or {}
     if quantization == "fp8" and quant_cfg.get("weight_block_size") == [128, 128]:
         return None
+    if quantization == "modelopt_mixed":
+        # MIXED_PRECISION with NVFP4 routed experts (e.g. nvidia/GLM-5.3-NVFP4):
+        # the MoE layers dispatch NVFP4, and MoE layers left out of the
+        # quantized set (e.g. a BF16 MTP layer) dispatch BF16; FP8 entries are
+        # dense layers. Both formats are one-sided ones.
+        layers = quant_cfg.get("quantized_layers") or (
+            quant_cfg.get("quantization") or {}
+        ).get("quantized_layers") or {}
+        moe_algos = {
+            str(info.get("quant_algo", "")).upper()
+            for name, info in layers.items()
+            if name.endswith(".experts") or ".experts." in name
+        }
+        if moe_algos and moe_algos <= {"NVFP4"}:
+            return None
+        return f"quantization='modelopt_mixed' with MoE algos {sorted(moe_algos)}"
     return f"quantization={quantization!r}"
 
 

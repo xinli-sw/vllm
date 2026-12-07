@@ -309,11 +309,23 @@ def _resize_cache(x: torch.Tensor, v: tuple[int, ...]) -> torch.Tensor:
     return x.flatten()[: prod(v)].view(*v)
 
 
+# pkern3 N2 (VLLM_GLM53_PGLUE names normq): the post-attention norm kernel quantized its output for the routed
+# experts already; (key, (q, sf)) until the next NVFP4 quant takes or clears it (glm53_pglue.take_fp4).
+PGLUE_FP4: list = [None]
+
+
 def _nvfp4_quantize(
     A: torch.Tensor,
     A_scale: torch.Tensor | None,
     is_sf_swizzled_layout: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if PGLUE_FP4[0] is not None:
+        from vllm.models.deepseek_v32.nvidia.ops import glm53_pglue
+
+        hit = None if is_sf_swizzled_layout else glm53_pglue.take_fp4(A, A_scale)
+        PGLUE_FP4[0] = None
+        if hit is not None:
+            return hit
     return ops.scaled_fp4_quant(A, A_scale, is_sf_swizzled_layout=is_sf_swizzled_layout)
 
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any
 
 from typing_extensions import override
@@ -21,9 +22,19 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
-from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.lend import (
+    RemoteChunkTransport,
+    parse_lend_config,
+    remote_rows_per_peer,
+)
+from vllm.v1.kv_offload.cpu.lend_staging import LendStagingConfig
+from vllm.v1.kv_offload.cpu.manager import (
+    CPUOffloadingManager,
+    ExclusiveCPUOffloadingManager,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
+    AnonymousOffloadRegion,
     SharedOffloadRegion,
 )
 
@@ -164,6 +175,50 @@ class CPUOffloadingSpec(OffloadingSpec):
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
 
+        # Lend: chunk ids past the local region live in lenders' host memory
+        # (kv_connector_extra_config "lend": {"peers": [{"addr", "offset",
+        # "bytes"}]}); see vllm/v1/kv_offload/cpu/lend.py.
+        self.lend_peers = parse_lend_config(self.extra_config.get("lend"))
+        self.num_local_chunks = self.num_chunks
+        self.num_remote_chunks = 0
+        self.lend_row_bytes = 0
+        self.lend_staging_rows = 0
+        self.lend_staging_config = LendStagingConfig.from_lend_config(
+            self.extra_config.get("lend")
+        )
+        if self.lend_peers:
+            if self.replicated_layout or self.blocks_per_chunk != 1:
+                raise ValueError(
+                    "lend needs per-rank (non-replicated) regions and blocks_per_chunk 1"
+                )
+            self.lend_row_bytes = round_up(
+                self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
+            )
+            self.num_remote_chunks = sum(
+                remote_rows_per_peer(peer, world_size, self.lend_row_bytes)
+                for peer in self.lend_peers
+            )
+            self.num_chunks = self.num_local_chunks + self.num_remote_chunks
+            # Host staging rows per worker for the remote hop (extra host memory,
+            # on top of cpu_bytes_to_use): a job's remote chunks need one row
+            # each while in flight (a restore and the demotions it causes).
+            lend_cfg = self.extra_config.get("lend")
+            staging_bytes = int(
+                (lend_cfg.get("staging_bytes") if isinstance(lend_cfg, dict) else None)
+                or 8 * 2**30
+            )
+            self.lend_staging_rows = max(1, staging_bytes // self.lend_row_bytes)
+            logger.info(
+                "Lend: %d local + %d remote CPU chunks from %d lender(s), %d host "
+                "staging rows per worker (%.2f GiB); staging %s",
+                self.num_local_chunks,
+                self.num_remote_chunks,
+                len(self.lend_peers),
+                self.lend_staging_rows,
+                self.lend_staging_rows * self.lend_row_bytes / 2**30,
+                self.lend_staging_config,
+            )
+
         self.cpu_info = CPUOffloadingInfo.from_config(
             config, self.num_chunks, self.kv_bytes_per_chunk
         )
@@ -178,6 +233,26 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.cache_policy_module_path: str | None = self.extra_config.get(
             "cache_policy_module_path"
         )
+        # Exclusive host tier: chunks enter on GPU prefix-cache eviction
+        # (demotion) instead of on compute, and promoted chunks go cold.
+        self.exclusive: bool = bool(self.extra_config.get("exclusive", False))
+        # glm53/kvevict: VLLM_GLM53_EVICT=slru selects the segmented LRU for the
+        # host tier (default off: the configured policy, LRU unless set).
+        evict_env = os.environ.get("VLLM_GLM53_EVICT", "").strip().lower()
+        if evict_env == "slru":
+            self.eviction_policy = "slru"
+            self.cache_policy_module_path = None
+        elif evict_env not in ("", "0", "off", "lru"):
+            raise ValueError(f"VLLM_GLM53_EVICT must be slru or off, not {evict_env}")
+        # "host_memory": "anonymous" backs per-rank (non-replicated) regions with
+        # anonymous memory instead of /dev/shm files, so the tier can exceed the
+        # /dev/shm tmpfs size. Default "shm".
+        host_memory = str(self.extra_config.get("host_memory", "shm"))
+        if host_memory not in ("shm", "anonymous"):
+            raise ValueError(f"host_memory must be shm or anonymous, not {host_memory}")
+        self.anonymous_host_memory: bool = host_memory == "anonymous"
+        if self.exclusive and self.blocks_per_chunk != 1:
+            raise ValueError("exclusive CPU offloading needs blocks_per_chunk 1")
 
     @classmethod
     @override
@@ -197,7 +272,22 @@ class CPUOffloadingSpec(OffloadingSpec):
             # Maximum entries in the internal tracker's LRU table.
             max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
 
-            self._manager = CPUOffloadingManager(
+            manager_cls: type[CPUOffloadingManager] = CPUOffloadingManager
+            if self.exclusive:
+                # The exclusive tier reorders the policy on demotion/promotion
+                # (touch / deprioritize): LRU, or SLRU (glm53/kvevict).
+                if (
+                    self.eviction_policy not in ("lru", "slru")
+                    or self.cache_policy_module_path
+                ):
+                    raise ValueError(
+                        "exclusive CPU offloading needs eviction_policy lru or slru"
+                    )
+                if store_threshold >= 2:
+                    raise ValueError("exclusive CPU offloading takes no store_threshold")
+                manager_cls = ExclusiveCPUOffloadingManager
+
+            self._manager = manager_cls(
                 num_chunks=self.num_chunks,
                 cache_policy=self.eviction_policy,
                 cache_policy_module_path=self.cache_policy_module_path,
@@ -220,7 +310,12 @@ class CPUOffloadingSpec(OffloadingSpec):
         prefault_shard: tuple[int, int] | None = None
         # num_chunks == 0 would size the region to zero bytes, which cannot be
         # mmap'd; fall back to the tensor path (empty tensors) as before.
-        if self._uses_shared_region() and self.num_chunks > 0:
+        num_local_chunks = self.num_local_chunks
+        # The region holds the local chunks plus the lend staging rows.
+        region_chunks = num_local_chunks + self.lend_staging_rows
+        if self.lend_peers and (self.replicated_layout or not self._uses_shared_region()):
+            raise ValueError("lend needs per-rank host regions (non-replicated layout)")
+        if self._uses_shared_region() and region_chunks > 0:
             # Replicated layout shares one region. Otherwise workers use
             # independent regions keyed by their logical rank.
             engine_id = self.config.engine_id
@@ -234,34 +329,60 @@ class CPUOffloadingSpec(OffloadingSpec):
                 row_bytes = round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )
-                # Every rank checks its node's aggregate before any pre-faults.
-                try:
-                    check_shm_free_space(
-                        self.num_chunks
-                        * row_bytes
-                        * self.config.parallel.local_world_size,
-                        allocation_name="CPU KV offload regions in /dev/shm",
-                    )
-                finally:
-                    _all_workers_barrier()
+                if not self.anonymous_host_memory:
+                    # Every rank checks its node's aggregate before any
+                    # pre-faults.
+                    try:
+                        check_shm_free_space(
+                            region_chunks
+                            * row_bytes
+                            * self.config.parallel.local_world_size,
+                            allocation_name="CPU KV offload regions in /dev/shm",
+                        )
+                    finally:
+                        _all_workers_barrier()
 
-            mmap_region = SharedOffloadRegion(
-                engine_id=engine_id,
-                num_chunks=self.num_chunks,
-                rank=0,
-                kv_bytes_per_chunk=row_bytes,
-                cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_all_workers_barrier if self.replicated_layout else None,
-                num_segments=REGION_SEGMENTS,
-                private=not self.replicated_layout,
-                populate_shard=None if self.async_init else prefault_shard,
-                populate=not self.async_init,
-            )
+            if self.anonymous_host_memory and not self.replicated_layout:
+                # Per-rank region in anonymous memory: not bounded by /dev/shm.
+                mmap_region = AnonymousOffloadRegion(
+                    engine_id=engine_id,
+                    num_chunks=region_chunks,
+                    rank=0,
+                    kv_bytes_per_chunk=row_bytes,
+                    cpu_page_size=self.cpu_page_size_per_worker,
+                    populate=not self.async_init,
+                )
+            else:
+                mmap_region = SharedOffloadRegion(
+                    engine_id=engine_id,
+                    num_chunks=region_chunks,
+                    rank=0,
+                    kv_bytes_per_chunk=row_bytes,
+                    cpu_page_size=self.cpu_page_size_per_worker,
+                    barrier=_all_workers_barrier if self.replicated_layout else None,
+                    num_segments=REGION_SEGMENTS,
+                    private=not self.replicated_layout,
+                    populate_shard=None if self.async_init else prefault_shard,
+                    populate=not self.async_init,
+                )
+        remote = None
+        if self.lend_peers:
+            assert mmap_region is not None
+            region = mmap_region
+
+            def remote() -> RemoteChunkTransport:
+                # Called by the worker once the region is pinned.
+                return self._create_lend_transport(kv_caches, region, num_local_chunks)
+
         try:
             return CPUOffloadingWorker(
                 kv_caches=kv_caches,
                 blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
+                num_cpu_chunks=num_local_chunks,
+                remote=remote,
+                num_staging_rows=self.lend_staging_rows,
+                lend_config=self.lend_staging_config,
+                lend_name=f"lend w{self.config.parallel.rank}",
                 mmap_region=mmap_region,
                 defer_host_setup=self.async_init,
                 prefault_shard=prefault_shard,
@@ -271,6 +392,35 @@ class CPUOffloadingSpec(OffloadingSpec):
             if mmap_region is not None:
                 mmap_region.cleanup()
             raise
+
+    def _create_lend_transport(
+        self,
+        kv_caches: CanonicalKVCaches,
+        mmap_region: SharedOffloadRegion,
+        num_local_chunks: int,
+    ):
+        """NIXL transport for this worker's slot of the remote (lent) chunks.
+
+        A remote row mirrors the worker's local row (the canonical tensors'
+        pages one after the other), so a staging row of the host region moves
+        to or from a lender row as one contiguous block of used_bytes."""
+        used_bytes = 0
+        for t in kv_caches.tensors:
+            used_bytes += t.page_size_bytes * self.blocks_per_chunk
+        assert used_bytes <= self.lend_row_bytes
+        staging_base = (
+            mmap_region.base_tensor.data_ptr() + num_local_chunks * self.lend_row_bytes
+        )
+        return RemoteChunkTransport(
+            self.lend_peers,
+            rank=self.config.parallel.rank,
+            world_size=self.config.parallel.world_size,
+            row_bytes=self.lend_row_bytes,
+            used_bytes=used_bytes,
+            staging_base=staging_base,
+            num_staging_rows=self.lend_staging_rows,
+            name_prefix=f"lend-{self.config.engine_id}",
+        )
 
     @override
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:

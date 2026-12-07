@@ -250,7 +250,9 @@ class SparseIndexerTopk(torch.nn.Module):
                     f"requires fp32 logits with stride(1) == 1, got "
                     f"dtype={logits.dtype}, stride={logits.stride()}"
                 )
-        elif self._backend == "flashinfer_gvr2":
+        elif self._backend in ("flashinfer_gvr2", "gvr2_ladder"):
+            # gvr2_ladder (GLM-5.3 gvrfix): the same contract; FlashInfer gvr2
+            # with the vendored SPLIT-form retry ladder (glm53_gvrfix)
             if not self._is_cuda:
                 failures.append("requires a CUDA platform")
             elif not current_platform.is_device_capability_family(100):
@@ -336,6 +338,19 @@ class SparseIndexerTopk(torch.nn.Module):
             num_rows_list=range(1, max_rows + 1),
             row_stride=logits.stride(0),
         )
+        if self._backend == "gvr2_ladder":
+            from vllm.model_executor.layers.glm53_gvrfix.host import warmup_ladder
+
+            lad_rows = warmup_ladder(
+                topk_tokens,
+                logits.shape[1],
+                range(1, max_rows + 1),
+                row_stride=logits.stride(0),
+            )
+            logger.info_once(
+                "GLM-5.3 gvrfix: SPLIT-form retry ladder engines for rows %s",
+                ",".join(str(r) for r in lad_rows),
+            )
         self._gvr2_warmed.add(key)
         logger.info_once(
             "Warmed up gvr_2 top-k for up to %d rows x %d (topk %d) in %.1fs",
@@ -583,6 +598,20 @@ class SparseIndexerTopk(torch.nn.Module):
                 max_seq_len=logits.shape[1],
                 top_k=topk_tokens,
             )
+            if not direct:
+                topk_indices.copy_(out)
+        elif backend == "gvr2_ladder":
+            # GLM-5.3 gvrfix: gvr2 with the SPLIT-form retry ladder (<= 32 rows);
+            # every other shape runs the stock gvr2 entry. Same call contract.
+            from vllm.model_executor.layers.glm53_gvrfix.host import run_varlen_ladder
+
+            if not torch.cuda.is_current_stream_capturing():
+                self._gvr2_warmup(logits, topk_tokens)
+            num_rows = logits.shape[0]
+            row_ends = self._row_ends(seq_lens, next_n, num_rows).contiguous()
+            direct = topk_indices.is_contiguous() and topk_indices.data_ptr() % 16 == 0
+            out = topk_indices if direct else torch.empty_like(topk_indices)
+            run_varlen_ladder(logits, row_ends, out, topk_tokens, logits.shape[1])
             if not direct:
                 topk_indices.copy_(out)
         elif backend == "torch":

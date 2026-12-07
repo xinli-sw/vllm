@@ -23,7 +23,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload.layerwise import max_layer_reload_bytes
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
-from vllm.utils.extensible_tensor import ExtensibleTensor
+from vllm.utils.extensible_tensor import ExtensibleTensor, rdma_chunk_bytes
 from vllm.utils.math_utils import round_up
 from vllm.utils.mem_utils import device_memory_info, format_gib
 from vllm.utils.vmm_driver import (
@@ -109,6 +109,9 @@ class ExtensibleKVCache:
         self.segment_offsets, self.segment_strides = self._segments(tensors, layout)
         self.bytes_per_block = sum(self.segment_strides)
         self.num_committed_blocks = 0
+        # Per-segment piece size once a defragmenting (RDMA-registered) commit
+        # ran; later commits keep its layout. None: one chunk per growth.
+        self.chunk_bytes: list[int] | None = None
         # Memory to keep free while committing before the final sizing, e.g.
         # the profiled activation peak the warmup steps are about to hit.
         self.reserved_headroom_bytes = 0
@@ -204,15 +207,33 @@ class ExtensibleKVCache:
         """
         num_blocks = min(num_blocks, self.capacity_blocks)
         sizes = [num_blocks * stride for stride in self.segment_strides]
+        if defragment and self.chunk_bytes is None:
+            # A segment above the cap is one allocation per piece, so each RDMA
+            # registration covers a single driver allocation below the cap.
+            self.chunk_bytes = [
+                piece if self.capacity_blocks * stride > piece else 0
+                for piece, stride in zip(
+                    map(rdma_chunk_bytes, self.segment_strides), self.segment_strides
+                )
+            ]
+            if not any(self.chunk_bytes):
+                self.chunk_bytes = None
         remap = (
-            defragment and not all(self.buffer.segments_backed_by_one_chunk(sizes))
+            defragment
+            and not all(
+                self.buffer.segments_backed_by_one_chunk(sizes)
+                if self.chunk_bytes is None
+                else self.buffer.segments_backed_by_chunks(sizes, self.chunk_bytes)
+            )
         ) or (shrink and num_blocks < self.num_committed_blocks)
         if remap:
             self.buffer.release_physical()
             self.num_committed_blocks = 0
         if num_blocks <= self.num_committed_blocks:
             return
-        self.buffer.resize_segments_(sizes, zero_new=True)
+        self.buffer.resize_segments_(
+            sizes, zero_new=True, chunk_bytes=self.chunk_bytes
+        )
         self.num_committed_blocks = num_blocks
         logger.debug(
             "Committed %d of %d KV cache blocks (%.2f GiB physical).",

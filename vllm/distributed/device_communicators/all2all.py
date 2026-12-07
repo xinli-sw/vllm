@@ -801,6 +801,17 @@ def _require_single_node_without_mnnvl() -> None:
     )
 
 
+def _keep_first_dispatch_format() -> bool:
+    import os
+
+    return os.environ.get("VLLM_ONE_SIDED_KEEP_FORMAT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
 class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
     """MoE EP communication using FlashInfer's NVLink one-sided wrapper."""
 
@@ -813,6 +824,9 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
         super().__init__(cpu_group)
         self.initialized = False
         self.communication: NVLinkOneSidedAlltoAll | None = None
+        # Fixed-size instances for one layer role each (mtail D4: the BF16 MTP
+        # draft MoE), next to the shared, growing instance above.
+        self.extra_communications: list[NVLinkOneSidedAlltoAll] = []
         self.top_k = 0
         self.num_experts = 0
 
@@ -875,8 +889,15 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
             # format may need fewer bytes than another layer's actual payload.
             if hidden_size < communication.params.hidden_size or (
                 hidden_size == communication.params.hidden_size
-                and dispatch_bytes < previous_bytes
+                and (dispatch_bytes < previous_bytes or _keep_first_dispatch_format())
             ):
+                # With VLLM_ONE_SIDED_KEEP_FORMAT (default on), a later layer
+                # with wider payloads (e.g. a BF16 MTP layer after NVFP4
+                # target layers) grows only the extra payload bytes: the
+                # instance keeps the first layer's dispatch format, which is
+                # the one FlashInfer's Lamport transport carries, so the
+                # target layers keep the Lamport transport (the wider layer
+                # takes the fence path).
                 params = communication.params
             params = replace(
                 params, max_tokens_per_rank=max(max_num_tokens, previous_max)
@@ -933,6 +954,68 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
         assert self.communication is not None, "One-sided communication not initialized"
         return self.communication
 
+    def make_extra_instance(
+        self,
+        max_num_tokens: int,
+        top_k: int,
+        num_experts: int,
+        hidden_size: int,
+        dispatch_format: "QuantFormat | None" = None,
+        extra_payload_bytes_per_token: int = 0,
+    ) -> "NVLinkOneSidedAlltoAll":
+        """A separate, fixed-capacity one-sided instance in its own dispatch
+        format (mtail D4), e.g. for the BF16 MTP draft MoE, whose payload rows
+        do not match the shared instance's (target) format and so never take
+        FlashInfer's Lamport transport there. Collective over the EP group:
+        every rank builds the same layer at the same point of model init."""
+        from flashinfer.moe_ep import (
+            BootstrapConfig,
+            MoEEpCommParams,
+            NVLinkOneSidedAlltoAll,
+            NVLinkOneSidedConfig,
+            create_communication,
+        )
+
+        from vllm.distributed.device_communicators.mnnvl_compat import (
+            CustomCommunicator,
+        )
+
+        params = MoEEpCommParams(
+            num_experts=num_experts,
+            top_k=top_k,
+            max_tokens_per_rank=max_num_tokens,
+            hidden_size=hidden_size,
+            dtype=torch.bfloat16,
+            dispatch_format=dispatch_format,
+        )
+        bootstrap = BootstrapConfig(
+            world_size=self.world_size,
+            rank=self.rank,
+            device=torch.accelerator.current_device_index(),
+            process_group=self.cpu_group,
+        )
+        config = NVLinkOneSidedConfig(
+            extra_payload_bytes_per_token=extra_payload_bytes_per_token,
+            use_low_precision_combine=envs.VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE,
+            comm_backend=CustomCommunicator(self.cpu_group),
+        )
+        dist.barrier(group=self.cpu_group)
+        with torch.device("cpu"):
+            instance = create_communication(bootstrap, params, backend=config)
+        assert isinstance(instance, NVLinkOneSidedAlltoAll)
+        self.extra_communications.append(instance)
+        logger.info(
+            "FlashInfer One-sided NVLink extra instance for rank %s, size %s, "
+            "hidden %s, format %s, max tokens/rank %s",
+            self.rank,
+            self.world_size,
+            hidden_size,
+            dispatch_format,
+            max_num_tokens,
+        )
+        dist.barrier(group=self.cpu_group)
+        return instance
+
     def get_handle(self, kwargs):
         return self
 
@@ -940,6 +1023,9 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
         if self.communication is not None:
             self.communication.destroy()
             self.communication = None
+        for instance in self.extra_communications:
+            instance.destroy()
+        self.extra_communications.clear()
         self.initialized = False
 
     def checkpoint_prepare(self) -> None:

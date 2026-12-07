@@ -293,6 +293,11 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self.scheduler_clock: float = 0.0
         self.reqs_in_batch: set[ReqId] = set()
         self.reqs_not_processed: set[ReqId] = set()
+        # kvx1 TP-dedup pull, decided once per step by the scheduler process so that
+        # every TP worker of the engine takes the same path for the step's loads.
+        self.kvx1_dedup: bool = True
+        # kvx1 VLLM_KVX1_VERIFY: loads every TP worker reported finished since the last step.
+        self.kvx1_verify: set[ReqId] = set()
         # Heartbeat data grouped by remote engine, sent by D worker to P.
         self.heartbeat_by_engine: dict[EngineId, HeartbeatInfo] = {}
         # Push mode (D side): registration data the D worker should send to

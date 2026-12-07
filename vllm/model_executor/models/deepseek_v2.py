@@ -427,6 +427,13 @@ class DeepseekV2MoE(nn.Module):
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=hidden_states
         )
+        if isinstance(final_hidden_states, tuple):
+            # SharedAddPending (fused_moe/runner/shared_add.py): the caller opted
+            # in to adding the shared-expert output in its next norm.
+            if self.is_sequence_parallel and not already_sequence_parallel:
+                final_hidden_states = final_hidden_states.materialize()
+            else:
+                return final_hidden_states
 
         if self.is_sequence_parallel and not already_sequence_parallel:
             final_hidden_states = tensor_model_parallel_all_gather(

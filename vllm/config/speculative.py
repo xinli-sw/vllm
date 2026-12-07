@@ -505,6 +505,12 @@ class SpeculativeConfig:
     inherits the target model's `--moe-backend` setting. Useful when the
     drafter and generator require different MoE kernels (e.g. quantized
     generator with unquantized drafter)."""
+    all2all_backend: str | None = None
+    """MoE all2all backend for the draft model (epcomm). When `None`, the draft
+    shares the target's. Lets the draft MoE keep a framework all2all (e.g.
+    "flashinfer_nvlink_one_sided") while the target runs a MoE-EP megakernel
+    that dispatches itself (all2all "passthrough"); pair it with
+    `moe_backend="auto"` so the draft does not inherit the megakernel."""
     attention_backend: AttentionBackendEnum | None = None
     """Attention backend to use for the draft model. When `None`, the backend is
     automatically selected. Useful when the drafter requires a different attention
@@ -728,6 +734,7 @@ class SpeculativeConfig:
             "tensor_parallel_size",
             "quantization",
             "moe_backend",
+            "all2all_backend",
             "attention_backend",
             "kv_cache_dtype",
             "max_model_len",
@@ -1913,6 +1920,14 @@ class SpeculativeConfig:
         applied separately, including the draft-specific redundant-expert count
         from eplb_config.
         """
+        if self.all2all_backend is not None:
+            # Shallow copies (not replace(): that rebuilds ParallelConfig and drops
+            # engine-resolved state), before the moe_backend replace below re-runs
+            # the passthrough binding against the draft's all2all backend.
+            vllm_config = copy.copy(vllm_config)
+            parallel_config = copy.copy(vllm_config.parallel_config)
+            parallel_config.all2all_backend = self.all2all_backend
+            vllm_config.parallel_config = parallel_config
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
                 sub_config = replace(getattr(vllm_config, config_name), **{dst: value})

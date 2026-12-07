@@ -37,6 +37,33 @@ def _zero_residual(hidden_states: torch.Tensor, max_token_num: int) -> torch.Ten
     return zeros[: hidden_states.shape[0]]
 
 
+def maybe_pdl_add_rms_norm(
+    hidden_states: torch.Tensor, residual: torch.Tensor, norm: RMSNorm
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """GLM-5.3 decode on GB300 (VLLM_GLM53_DECODE_GEMM): a PDL-chained fused add +
+    RMSNorm, so the projection after the norm can prefetch its weights. Used at
+    TP 1 (below) and on the TP > 1 sequence-parallel path (the decoder layer's
+    input/post-attention norms on its token shard). Returns None when it does not
+    apply (the caller runs the stock norm)."""
+    if not current_platform.is_cuda() or norm.variance_size_override is not None:
+        return None
+    from vllm.models.deepseek_v32.nvidia import glm53_decode_gemm
+
+    if not glm53_decode_gemm.pdl_norm_active(hidden_states):
+        return None
+    from vllm.models.deepseek_v32.nvidia.ops.pdl_add_rms_norm import (
+        pdl_fused_add_rms_norm,
+    )
+
+    return pdl_fused_add_rms_norm(
+        hidden_states, residual, norm.weight.data, norm.variance_epsilon
+    )
+
+
+# Kept for callers of the earlier private name.
+_maybe_pdl_add_rms_norm = maybe_pdl_add_rms_norm
+
+
 def fused_allreduce_rms_norm(
     hidden_states: torch.Tensor,
     residual: torch.Tensor | None,
@@ -57,6 +84,9 @@ def fused_allreduce_rms_norm(
     if tp_size == 1:
         if residual is None:
             return norm(hidden_states), hidden_states
+        out = maybe_pdl_add_rms_norm(hidden_states, residual, norm)
+        if out is not None:
+            return out
         return norm(hidden_states, residual)
 
     if flashinfer_trtllm_fused_allreduce_norm is not None:

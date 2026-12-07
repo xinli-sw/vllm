@@ -215,6 +215,11 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         uniform_token_count = get_uniform_decode_token_count(
             num_reqs, num_tokens, max_query_len, input_batch.decode_graph_eligible
         )
+        if dummy_run and dp_sync_state is not None:
+            # Dummy batches spread a padded token count unevenly over their
+            # requests (InputBatch.make_dummy); the reused DP agreement decides
+            # the dispatch, so take its count (see target_dependent_ar).
+            uniform_token_count = dp_sync_state.uniform_token_count
         batch_desc, batch_sync = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,

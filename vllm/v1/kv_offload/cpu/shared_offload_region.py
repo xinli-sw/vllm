@@ -560,3 +560,70 @@ class SharedOffloadRegion:
                     "Failed to unlink path %s", self.mmap_path, exc_info=True
                 )
             self._creator = False
+
+
+class AnonymousOffloadRegion(SharedOffloadRegion):
+    """A private offload region backed by anonymous memory, not /dev/shm files.
+
+    Same layout and API as a private `SharedOffloadRegion` (one worker, rows of
+    `kv_bytes_per_chunk`, this worker's slot at `rank * cpu_page_size`), but
+    its size is bounded by host memory and the container's memory limit, not
+    by the /dev/shm tmpfs size. For per-rank (non-replicated) regions only: no peer maps it.
+    """
+
+    def __init__(
+        self,
+        engine_id: str,
+        num_chunks: int,
+        rank: int | None,
+        kv_bytes_per_chunk: int,
+        cpu_page_size: int,
+        *,
+        populate: bool = True,
+    ) -> None:
+        self.page_size = mmap.PAGESIZE
+        assert kv_bytes_per_chunk % self.page_size == 0
+        self.num_chunks = num_chunks
+        self._row_stride = kv_bytes_per_chunk
+        self.total_size_bytes = self.num_chunks * self._row_stride
+        self.cpu_page_size = cpu_page_size
+        self.mmap_path = f"<anonymous:{engine_id}>"
+        self._segments = []
+        self._creator = False
+        self.rank = rank
+        if rank is not None:
+            self._worker_offset = rank * cpu_page_size
+            self._worker_area_end = (rank + 1) * cpu_page_size
+        self.fd = None
+        self.mmap_obj = mmap.mmap(
+            -1,
+            self.total_size_bytes,
+            flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        )
+        # Keep the (pinned) pages out of fork() children.
+        self.mmap_obj.madvise(mmap.MADV_DONTFORK)
+        exclude_from_core_dump(self.mmap_obj)
+        self._base = torch.frombuffer(memoryview(self.mmap_obj), dtype=torch.int8)
+        self._views = []
+        self._canonical_offset = 0
+        self.is_pinned = False
+        self.pinned_addresses = []
+        logger.info(
+            "Mapped anonymous CPU offload region %s (%.2f GB)",
+            self.mmap_path,
+            self.total_size_bytes / 1e9,
+        )
+        if not populate:
+            return
+        populate_write_fn = _get_populate_write_fn(self.mmap_obj)
+        t0 = time.perf_counter()
+        if rank is not None:
+            for offset, length in self.iter_worker_slot_ranges():
+                populate_write_fn(self.mmap_obj, offset, length)
+        else:
+            populate_write_fn(self.mmap_obj, 0, self.total_size_bytes)
+        logger.info(
+            "Pre-faulted anonymous CPU offload region in %.1f s",
+            time.perf_counter() - t0,
+        )

@@ -1,0 +1,4487 @@
+{
+ "topology": "tp4",
+ "ranks": 4,
+ "arch": "sm_103a",
+ "kernels": {
+  "1461f754b315b178adff2828": {
+   "key": "1461f754b315b178adff2828",
+   "name": "glm53_c1_mla_selector_q4_shard2r0_replicated_asyncpublish_fenced65_noexchange_earlyexit_exittrigger_triggercands_pga406f351fa_bf16w",
+   "family": "mla_selector",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mla_selector_1461f754.cu",
+   "source_sha256": "e978aaccce5b60798eb696b888eb95c92093c53336895af0ef00975a8ee63d50",
+   "kernel_symbol": "kernel_glm53_mla_selector",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 215040,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaX",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "QakiWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "WisWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "KeyGamma",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "KeyBias",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaQ",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "WqbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "CurPos",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "IndexKeyCache",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "QA",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RawKey",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "HeadWeights",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RawQuery",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "IndexQuery",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Scores",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectedIds",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectState",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "score_stride",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "selection_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "selection_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "selection_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "pointer",
+     "name": "BlockTable",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mla_selector_q4_shard2_local",
+     "prepare_glm53_c1_mla_selector_sharded_local"
+    ],
+    [
+     "glm53_c1.mla_selector_q4_shard2",
+     "prepare_glm53_c1_mla_selector_sharded"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 303304,
+    "cubin_sha256": "28536bff534a5be74589881636b5c678b3a1a920795cba586052d445317cc00d",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "async_publish": true,
+     "bounded_bucket": false,
+     "broadcast_inverse": true,
+     "cache_layout": "{\"format\":\"fp8_mla_576\",\"planes\":{\"index_key\":{\"block_size\":64,\"block_stride\":8448,\"offset\":0,\"pitch\":128,\"width\":128},\"index_scale\":{\"block_size\":64,\"block_stride\":8448,\"offset\":8192,\"pitch\":4,\"width\":4},\"latent\":{\"block_size\":64,\"block_stride\":36864,\"offset\":0,\"pitch\":576,\"width\":512},\"rope\":{\"block_size\":64,\"block_stride\":36864,\"offset\":512,\"pitch\":576,\"width\":64}}}",
+     "compute_x": true,
+     "cta_slots": true,
+     "direct_emit": true,
+     "early_exit": true,
+     "early_prelist": true,
+     "early_refill": true,
+     "early_refine": true,
+     "early_slots": false,
+     "exit_trigger": true,
+     "fast_bucket_emit": true,
+     "fast_ids": true,
+     "fenced_sites": 65,
+     "fp8_keys": true,
+     "group_publish": true,
+     "hop_a_prefetch": true,
+     "hop_coalesced_sums": true,
+     "hop_strided": true,
+     "keep_from": 65536,
+     "keep_lists": true,
+     "key_evict_first": true,
+     "key_prefetch": false,
+     "lean_select": true,
+     "listing_unroll": 4,
+     "loader_bounds": true,
+     "near_from": 0,
+     "near_top": false,
+     "no_exchange": true,
+     "prelist": true,
+     "producer_rope": true,
+     "q_tokens": 4,
+     "replicated_refine": true,
+     "rolled_select": true,
+     "scale_tile": true,
+     "score_ablate": 0,
+     "score_overlap": null,
+     "score_query_rope": true,
+     "score_ws": true,
+     "seed_lower": true,
+     "shard_rank": 0,
+     "shards": 2,
+     "stage_hoist": true,
+     "staged_emit": true,
+     "stop": "select",
+     "stream_from": null,
+     "stream_refine": true,
+     "timeline": false,
+     "trigger_cands": true,
+     "unit_skip": true,
+     "ws_one_warp": true
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp",
+     "kernel_sharded.cpp"
+    ],
+    "host_source_sha256": "62ea6852ae0b616f04c0fefa99ce6307d16322533566faacccdd54fb13824d77"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     4
+    ],
+    [
+     "int64_t",
+     "kSelectStateWords",
+     330102
+    ],
+    [
+     "int64_t",
+     "kMaxContext",
+     1048576
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ],
+    [
+     "int64_t",
+     "kSelectionBytes",
+     131072
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     6840
+    ],
+    [
+     "bool",
+     "kFp8IndexKeys",
+     true
+    ],
+    [
+     "int64_t[3]",
+     "kQakiShape",
+     [
+      68,
+      12,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kWisShape",
+     [
+      2,
+      6,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kWqbShape",
+     [
+      128,
+      4,
+      32768
+     ]
+    ],
+    [
+     "bool",
+     "kS1Front",
+     false
+    ],
+    [
+     "int64_t",
+     "kS1FrontSliceBytes",
+     287232
+    ],
+    [
+     "int",
+     "kS1FrontRanks",
+     3
+    ],
+    [
+     "int64_t",
+     "kShardRank",
+     0
+    ],
+    [
+     "int64_t",
+     "kShardSelectionBytes",
+     2750464
+    ],
+    [
+     "int",
+     "kExtraPointers",
+     0
+    ],
+    [
+     "int64_t",
+     "kOutputSliceBytes",
+     393216
+    ],
+    [
+     "#define",
+     "GLM53_PAGED_CACHE",
+     "1"
+    ],
+    [
+     "int64_t",
+     "kPagedBlockSize",
+     64
+    ],
+    [
+     "bool",
+     "kPagedLatent",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedLatentStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedLatentOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentPitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedLatentWidth",
+     512
+    ],
+    [
+     "bool",
+     "kPagedLatentScale",
+     false
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleStride",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScalePitch",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleWidth",
+     1
+    ],
+    [
+     "bool",
+     "kPagedRope",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedRopeStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedRopeOffset",
+     512
+    ],
+    [
+     "int64_t",
+     "kPagedRopePitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedRopeWidth",
+     64
+    ],
+    [
+     "bool",
+     "kPagedIndexKey",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyPitch",
+     128
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyWidth",
+     128
+    ],
+    [
+     "bool",
+     "kPagedIndexScale",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleOffset",
+     8192
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScalePitch",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleWidth",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedSentinelRow",
+     2147483647
+    ]
+   ]
+  },
+  "1a998dbf59ce79e26d852fad": {
+   "key": "1a998dbf59ce79e26d852fad",
+   "name": "glm53_c1_mtp_preprocess_q4",
+   "family": "mtp_preprocess",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mtp_preprocess_1a998dbf.cu",
+   "source_sha256": "14be8221f1bcee7822bf9e79fd3cfef9a248f05886581ae91f5921eb83d64b64",
+   "kernel_symbol": "kernel_glm53_mtp_preprocess",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 214016,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "Rows",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Gamma",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Weight",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "Position",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "LocalO",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mtp_preprocess_q4_local",
+     "prepare_glm53_c1_mtp_preprocess_local"
+    ],
+    [
+     "glm53_c1.mtp_preprocess_q4",
+     "prepare_glm53_c1_mtp_preprocess"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 64118,
+    "cubin_sha256": "743a775880dc4f5139c6519255b137e6028f7d6067bf8767ef2a56bd9a0d6e7b",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "q_tokens": 4
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp"
+    ],
+    "host_source_sha256": "e21c642baff9f2c1675e5ff0b8ce017b29366c4be74e1bcd22a3da91a9400523"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     4
+    ],
+    [
+     "int64_t",
+     "kHidden",
+     6144
+    ],
+    [
+     "int64_t",
+     "kGridCtas",
+     128
+    ],
+    [
+     "int64_t",
+     "kWeightBytes",
+     37748736
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ]
+   ]
+  },
+  "24868719935f027eccd7fd73": {
+   "key": "24868719935f027eccd7fd73",
+   "name": "glm53_c1_fused_moe_q4_nvfp4_exittrigger_down_unswapped_vllm_flashinfer_cutlass_tp4",
+   "family": "fused_moe",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/fused_moe_24868719.cu",
+   "source_sha256": "62457999ead6af070f766f27eb37c5d8c2193b3136575acd96087dbb0732f2e5",
+   "kernel_symbol": "kernel_glm53_fused_moe_q4_nvfp4",
+   "block": [
+    448,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 232448,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Gamma",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouterWeight",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "CorrectionBias",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "RoutedUp",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "RoutedDown",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "SharedUp",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "SharedDown",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "ExpertScales",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouterLogits",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Activation",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "SharedActivation",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouteIds",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouteWeights",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "LocalO",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base4",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base5",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base6",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base7",
+     "type": "uint64"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.fused_moe_q4_nvfp4_local",
+     "prepare_glm53_c1_fused_moe_q4_nvfp4_local"
+    ],
+    [
+     "glm53_c1.fused_moe_q4_nvfp4",
+     "prepare_glm53_c1_fused_moe_q4_nvfp4"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 169386,
+    "cubin_sha256": "fe81e79958ceb9ee415a0b84954521d8307cea3e0068e39d576b76d974a603c0",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "down_unswapped": true,
+     "exit_trigger": true,
+     "expert_layout": "vllm_flashinfer_cutlass",
+     "world": 4
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel_q4_nvfp4.cpp"
+    ],
+    "host_source_sha256": "b658380c382dea467a572c6d30035f6df4ada4c5336cae87ca66728fb0955552"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQ",
+     4
+    ],
+    [
+     "int64_t",
+     "kHidden",
+     6144
+    ],
+    [
+     "int64_t",
+     "kExperts",
+     256
+    ],
+    [
+     "int64_t",
+     "kTopK",
+     8
+    ],
+    [
+     "int64_t",
+     "kShard",
+     512
+    ],
+    [
+     "int64_t",
+     "kPlanes",
+     33
+    ],
+    [
+     "int64_t",
+     "kPlaneBytes",
+     288
+    ],
+    [
+     "int64_t",
+     "kExpertScaleRows",
+     5
+    ],
+    [
+     "int64_t",
+     "kGridCtas",
+     144
+    ],
+    [
+     "int64_t",
+     "kRoutedUpBytes",
+     805306368
+    ],
+    [
+     "int64_t",
+     "kRoutedDownBytes",
+     402653184
+    ],
+    [
+     "int64_t",
+     "kSharedUpBytes",
+     12582912
+    ],
+    [
+     "int64_t",
+     "kSharedDownBytes",
+     6291456
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     24593
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ]
+   ]
+  },
+  "4065f801eaa262af608c16d2": {
+   "key": "4065f801eaa262af608c16d2",
+   "name": "glm53_c1_fused_moe_bf16_tp4_dense",
+   "family": "fused_moe",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/fused_moe_4065f801.cu",
+   "source_sha256": "128bc6780fba541178dabbd2f73b1ebcb1af50710f028b3f2682defc9aa371cf",
+   "kernel_symbol": "kernel_glm53_fused_moe_bf16_tp4",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 232448,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Gamma",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouterWeight",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "CorrectionBias",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "RoutedUp",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "RoutedDown",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "SharedUp",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "SharedDown",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouterLogits",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Activation",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouteIds",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "RouteWeights",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "LocalO",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "pointer",
+     "name": "ExpertMaps",
+     "type": "uint8"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.fused_moe_bf16_local",
+     "prepare_glm53_c1_fused_moe_bf16_tp4_local"
+    ],
+    [
+     "glm53_c1.fused_moe_bf16",
+     "prepare_glm53_c1_fused_moe_bf16_tp4"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 125846,
+    "cubin_sha256": "cbc59f1dec9d6a045a7fdc7ad686b3e81ecd897a71a1fdc84c459e7c713a9ad0",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "strict_fences": true
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel_bf16_tp4.cpp"
+    ],
+    "host_source_sha256": "a3332a5fc947a4276c45f807510a4559e70e5a605be8005b40b54f46ec028bbc"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kHidden",
+     6144
+    ],
+    [
+     "int64_t",
+     "kExperts",
+     256
+    ],
+    [
+     "int64_t",
+     "kTopK",
+     8
+    ],
+    [
+     "int64_t",
+     "kShard",
+     512
+    ],
+    [
+     "int64_t",
+     "kPlanes",
+     9
+    ],
+    [
+     "int64_t",
+     "kGridCtas",
+     144
+    ],
+    [
+     "int64_t",
+     "kRoutedUpBytes",
+     3221225472
+    ],
+    [
+     "int64_t",
+     "kRoutedDownBytes",
+     1610612736
+    ],
+    [
+     "int64_t",
+     "kSharedUpBytes",
+     12582912
+    ],
+    [
+     "int64_t",
+     "kSharedDownBytes",
+     6291456
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     68816
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     98304
+    ]
+   ]
+  },
+  "42443a0adf184fe3f9e1ecd5": {
+   "key": "42443a0adf184fe3f9e1ecd5",
+   "name": "glm53_c1_mla_worker_q4_async_publishTrue_early_tailTrue_exit_triggerTrue_gather_evict_firstTrue_latent_push2_pe_evict_firstTrue_proxy_globalTrue_push_allTrue_push_headsTrue_push_idsTrue_replicated_refineTrue_h16_fp8_pga406f351fa_bf16w",
+   "family": "mla_worker",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mla_worker_42443a0a.cu",
+   "source_sha256": "dc606d27c2dc5d769b4b5ce5d4669460ca3c78203314cd63178459598081bb0e",
+   "kernel_symbol": "kernel_glm53_mla_worker",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 222464,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaX",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "InputWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaQ",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "QueryWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "AbsorbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaKV",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "CurPos",
+     "type": "int32"
+    },
+    {
+     "kind": "tensor_map",
+     "name": "KvCache",
+     "type": "CUtensorMap"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVCachePtr",
+     "type": "uint16"
+    },
+    {
+     "kind": "pointer",
+     "name": "PECache",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectionMailbox",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Handoff",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialO",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialLSE",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "OWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "Hidden",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "pointer",
+     "name": "BlockTable",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mla_worker_q4_h16_push_fp8_full_local",
+     "prepare_glm53_c1_mla_worker_local"
+    ],
+    [
+     "glm53_c1.mla_worker_q4_h16_push_fp8_full",
+     "prepare_glm53_c1_mla_worker_push"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 196486,
+    "cubin_sha256": "21a98fd4672d6e4477d66edd461f3b86c91c1634cda318e3d63bbc338908aaa5",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "async_publish": true,
+     "cache_layout": "{\"format\":\"fp8_mla_576\",\"planes\":{\"index_key\":{\"block_size\":64,\"block_stride\":8448,\"offset\":0,\"pitch\":128,\"width\":128},\"index_scale\":{\"block_size\":64,\"block_stride\":8448,\"offset\":8192,\"pitch\":4,\"width\":4},\"latent\":{\"block_size\":64,\"block_stride\":36864,\"offset\":0,\"pitch\":576,\"width\":512},\"rope\":{\"block_size\":64,\"block_stride\":36864,\"offset\":512,\"pitch\":576,\"width\":64}}}",
+     "early_tail": true,
+     "exit_trigger": true,
+     "gather_evict_first": true,
+     "heads": 16,
+     "latent_fp8": true,
+     "latent_push": 2,
+     "pe_evict_first": true,
+     "proxy_global": true,
+     "push_all": true,
+     "push_heads": true,
+     "push_ids": true,
+     "q_tokens": 4,
+     "replicated_refine": true,
+     "stop": "tail",
+     "timeline": false
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp",
+     "kernel_push.cpp"
+    ],
+    "host_source_sha256": "fff2721bde634aefa5ef7acd222b7b2d49fc5b386bb18762fbc9f8f06bfe20b8"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     4
+    ],
+    [
+     "int64_t",
+     "kHeads",
+     16
+    ],
+    [
+     "int64_t",
+     "kLseStride",
+     16
+    ],
+    [
+     "bool",
+     "kLocalIds",
+     false
+    ],
+    [
+     "bool",
+     "kLatentFp8",
+     true
+    ],
+    [
+     "bool",
+     "kRoleParam",
+     false
+    ],
+    [
+     "int64_t",
+     "kHandoffWords",
+     108544
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     559232
+    ],
+    [
+     "int64_t",
+     "kSelectionRows",
+     4
+    ],
+    [
+     "int64_t",
+     "kMaxCacheRows",
+     4194304
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     15212
+    ],
+    [
+     "int64_t[3]",
+     "kAbsorbShape",
+     [
+      128,
+      1,
+      24576
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kQueryShape",
+     [
+      416,
+      4,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kInputShape",
+     [
+      82,
+      12,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kKvbShape",
+     [
+      128,
+      1,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kOShape",
+     [
+      128,
+      16,
+      24576
+     ]
+    ],
+    [
+     "bool",
+     "kS1Input",
+     false
+    ],
+    [
+     "int64_t",
+     "kS1SliceBytes",
+     923648
+    ],
+    [
+     "int64_t",
+     "kLatentStageBytes",
+     0
+    ],
+    [
+     "#define",
+     "GLM53_PAGED_CACHE",
+     "1"
+    ],
+    [
+     "int64_t",
+     "kPagedBlockSize",
+     64
+    ],
+    [
+     "bool",
+     "kPagedLatent",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedLatentStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedLatentOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentPitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedLatentWidth",
+     512
+    ],
+    [
+     "bool",
+     "kPagedLatentScale",
+     false
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleStride",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScalePitch",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleWidth",
+     1
+    ],
+    [
+     "bool",
+     "kPagedRope",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedRopeStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedRopeOffset",
+     512
+    ],
+    [
+     "int64_t",
+     "kPagedRopePitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedRopeWidth",
+     64
+    ],
+    [
+     "bool",
+     "kPagedIndexKey",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyPitch",
+     128
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyWidth",
+     128
+    ],
+    [
+     "bool",
+     "kPagedIndexScale",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleOffset",
+     8192
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScalePitch",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleWidth",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedSentinelRow",
+     2147483647
+    ]
+   ]
+  },
+  "5280375183a7211e4db66ba6": {
+   "key": "5280375183a7211e4db66ba6",
+   "name": "glm53_c1_mtp_preprocess_q1",
+   "family": "mtp_preprocess",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mtp_preprocess_52803751.cu",
+   "source_sha256": "cc3b9d15d0df5dffa0bfaed2c1ee5efc0828af08fb5ee8af15a9d6439ea07035",
+   "kernel_symbol": "kernel_glm53_mtp_preprocess",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 214016,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "Rows",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Gamma",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Weight",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "Position",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "LocalO",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mtp_preprocess_q1_local",
+     "prepare_glm53_c1_mtp_preprocess_local"
+    ],
+    [
+     "glm53_c1.mtp_preprocess_q1",
+     "prepare_glm53_c1_mtp_preprocess"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 48250,
+    "cubin_sha256": "920e1c9fea40e9fedad50d93b9fea4554862c352cc014237da7b3c4a58231eea",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "q_tokens": 1
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp"
+    ],
+    "host_source_sha256": "9b8a91b24d0b1d5053d6ac1e6f5b9cd92726be6ea404ca35f42157e00583615e"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     1
+    ],
+    [
+     "int64_t",
+     "kHidden",
+     6144
+    ],
+    [
+     "int64_t",
+     "kGridCtas",
+     128
+    ],
+    [
+     "int64_t",
+     "kWeightBytes",
+     37748736
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ]
+   ]
+  },
+  "587d68b9ac1f8b1fa39c3b7e": {
+   "key": "587d68b9ac1f8b1fa39c3b7e",
+   "name": "glm53_c1_dense_ffn_q4_w8a8_exittrigger_xfirst_directreceive_peermajorsend",
+   "family": "dense_ffn",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/dense_ffn_587d68b9.cu",
+   "source_sha256": "2d6e79abce65beba77f5d1dca4e027922ee08a0ce77b1223a01a740b0f9bb73a",
+   "kernel_symbol": "kernel_glm53_dense_ffn_q4_w8a8",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 218624,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Gamma",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "DenseUp",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "DenseDown",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "ActInvScales",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Activation",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "LocalO",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.dense_ffn_q4_local",
+     "prepare_glm53_c1_dense_ffn_q4_local"
+    ],
+    [
+     "glm53_c1.dense_ffn_q4",
+     "prepare_glm53_c1_dense_ffn_q4"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 131578,
+    "cubin_sha256": "4ee16c896afaf8999535d8ad473134b681a4609cf5c86cebd5e63eae9ffd7c80",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "direct_receive": true,
+     "exit_trigger": true,
+     "peer_major_send": true,
+     "strict_fences": true,
+     "x_first": true
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel_q4_w8a8.cpp"
+    ],
+    "host_source_sha256": "88cf1eba2398d2d714e52e1745cd65ffefd8b96fedcf71b48f1d01c9cef1a775"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQ",
+     4
+    ],
+    [
+     "int64_t",
+     "kHidden",
+     6144
+    ],
+    [
+     "int64_t",
+     "kIntermediate",
+     3072
+    ],
+    [
+     "int64_t",
+     "kGridCtas",
+     128
+    ],
+    [
+     "int64_t",
+     "kDenseUpBytes",
+     37822464
+    ],
+    [
+     "int64_t",
+     "kDenseDownBytes",
+     18972672
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     1792
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ]
+   ]
+  },
+  "671f3e9c1a87d55177bab210": {
+   "key": "671f3e9c1a87d55177bab210",
+   "name": "glm53_c1_mla_selector_q4_shard2r1_replicated_asyncpublish_fenced65_noexchange_earlyexit_exittrigger_triggercands_pga406f351fa_bf16w",
+   "family": "mla_selector",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mla_selector_671f3e9c.cu",
+   "source_sha256": "be51f5699919abc17c36774b38a362fa0f162ce88016edcb68ee674ee2d56a26",
+   "kernel_symbol": "kernel_glm53_mla_selector",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 215040,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaX",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "QakiWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "WisWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "KeyGamma",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "KeyBias",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaQ",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "WqbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "CurPos",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "IndexKeyCache",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "QA",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RawKey",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "HeadWeights",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RawQuery",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "IndexQuery",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Scores",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectedIds",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectState",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "score_stride",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "selection_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "selection_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "selection_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "pointer",
+     "name": "BlockTable",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mla_selector_q4_shard2_local",
+     "prepare_glm53_c1_mla_selector_sharded_local"
+    ],
+    [
+     "glm53_c1.mla_selector_q4_shard2",
+     "prepare_glm53_c1_mla_selector_sharded"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 304150,
+    "cubin_sha256": "1e5d12b47217b394fdda144406c6c07eddba50b109d4809cc817ed368dca6c20",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "async_publish": true,
+     "bounded_bucket": false,
+     "broadcast_inverse": true,
+     "cache_layout": "{\"format\":\"fp8_mla_576\",\"planes\":{\"index_key\":{\"block_size\":64,\"block_stride\":8448,\"offset\":0,\"pitch\":128,\"width\":128},\"index_scale\":{\"block_size\":64,\"block_stride\":8448,\"offset\":8192,\"pitch\":4,\"width\":4},\"latent\":{\"block_size\":64,\"block_stride\":36864,\"offset\":0,\"pitch\":576,\"width\":512},\"rope\":{\"block_size\":64,\"block_stride\":36864,\"offset\":512,\"pitch\":576,\"width\":64}}}",
+     "compute_x": true,
+     "cta_slots": true,
+     "direct_emit": true,
+     "early_exit": true,
+     "early_prelist": true,
+     "early_refill": true,
+     "early_refine": true,
+     "early_slots": false,
+     "exit_trigger": true,
+     "fast_bucket_emit": true,
+     "fast_ids": true,
+     "fenced_sites": 65,
+     "fp8_keys": true,
+     "group_publish": true,
+     "hop_a_prefetch": true,
+     "hop_coalesced_sums": true,
+     "hop_strided": true,
+     "keep_from": 65536,
+     "keep_lists": true,
+     "key_evict_first": true,
+     "key_prefetch": false,
+     "lean_select": true,
+     "listing_unroll": 4,
+     "loader_bounds": true,
+     "near_from": 0,
+     "near_top": false,
+     "no_exchange": true,
+     "prelist": true,
+     "producer_rope": true,
+     "q_tokens": 4,
+     "replicated_refine": true,
+     "rolled_select": true,
+     "scale_tile": true,
+     "score_ablate": 0,
+     "score_overlap": null,
+     "score_query_rope": true,
+     "score_ws": true,
+     "seed_lower": true,
+     "shard_rank": 1,
+     "shards": 2,
+     "stage_hoist": true,
+     "staged_emit": true,
+     "stop": "select",
+     "stream_from": null,
+     "stream_refine": true,
+     "timeline": false,
+     "trigger_cands": true,
+     "unit_skip": true,
+     "ws_one_warp": true
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp",
+     "kernel_sharded.cpp"
+    ],
+    "host_source_sha256": "f0188188229f0d395f20265c16e29a68b4c9f4998e3559c7af4213704b81843d"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     4
+    ],
+    [
+     "int64_t",
+     "kSelectStateWords",
+     330102
+    ],
+    [
+     "int64_t",
+     "kMaxContext",
+     1048576
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ],
+    [
+     "int64_t",
+     "kSelectionBytes",
+     131072
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     6840
+    ],
+    [
+     "bool",
+     "kFp8IndexKeys",
+     true
+    ],
+    [
+     "int64_t[3]",
+     "kQakiShape",
+     [
+      68,
+      12,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kWisShape",
+     [
+      2,
+      6,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kWqbShape",
+     [
+      128,
+      4,
+      32768
+     ]
+    ],
+    [
+     "bool",
+     "kS1Front",
+     false
+    ],
+    [
+     "int64_t",
+     "kS1FrontSliceBytes",
+     287232
+    ],
+    [
+     "int",
+     "kS1FrontRanks",
+     3
+    ],
+    [
+     "int64_t",
+     "kShardRank",
+     1
+    ],
+    [
+     "int64_t",
+     "kShardSelectionBytes",
+     2750464
+    ],
+    [
+     "int",
+     "kExtraPointers",
+     0
+    ],
+    [
+     "int64_t",
+     "kOutputSliceBytes",
+     393216
+    ],
+    [
+     "#define",
+     "GLM53_PAGED_CACHE",
+     "1"
+    ],
+    [
+     "int64_t",
+     "kPagedBlockSize",
+     64
+    ],
+    [
+     "bool",
+     "kPagedLatent",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedLatentStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedLatentOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentPitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedLatentWidth",
+     512
+    ],
+    [
+     "bool",
+     "kPagedLatentScale",
+     false
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleStride",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScalePitch",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleWidth",
+     1
+    ],
+    [
+     "bool",
+     "kPagedRope",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedRopeStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedRopeOffset",
+     512
+    ],
+    [
+     "int64_t",
+     "kPagedRopePitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedRopeWidth",
+     64
+    ],
+    [
+     "bool",
+     "kPagedIndexKey",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyPitch",
+     128
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyWidth",
+     128
+    ],
+    [
+     "bool",
+     "kPagedIndexScale",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleOffset",
+     8192
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScalePitch",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleWidth",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedSentinelRow",
+     2147483647
+    ]
+   ]
+  },
+  "820b0ec7f89bec9cbaae671f": {
+   "key": "820b0ec7f89bec9cbaae671f",
+   "name": "glm53_c1_prologue_q4",
+   "family": "prologue",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/prologue_820b0ec7.cu",
+   "source_sha256": "4611209e844279eaa69bf5c20884ebe283243196bc23d3b2cd65422427a66686",
+   "kernel_symbol": "kernel_glm53_prologue",
+   "block": [
+    256,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 0,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "TokenIds",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Position",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Embedding",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RopeTable",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Hidden",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "scalar",
+     "name": "rope_capacity",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.prologue_q4",
+     "prepare_glm53_c1_prologue"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 7126,
+    "cubin_sha256": "c50f25a689b39793fd63c0a0228549d7076cc6a5d134b4ad61e948913d4627a0",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "q_tokens": 4
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp"
+    ],
+    "host_source_sha256": "c334074909451472a2147d37e5c7a599d20c188ccca07cd4ff33989205184b35"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     4
+    ]
+   ]
+  },
+  "a4cf82e4b0b79fb325fe5291": {
+   "key": "a4cf82e4b0b79fb325fe5291",
+   "name": "glm53_c1_lm_head_top1_q1_rpl_tagged_claim",
+   "family": "lm_head",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/lm_head_a4cf82e4.cu",
+   "source_sha256": "776cc1d4f551a097468f9c4faad8d11c9687d62aff39212e8cd585f263e552fe",
+   "kernel_symbol": "kernel_glm53_lm_head_top1",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 201728,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "NormWeight",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "LmHead",
+     "type": "uint8"
+    },
+    {
+     "kind": "pointer",
+     "name": "Logits",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Partials",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "RankRecord",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Winner",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Done",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "NormRows",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Tokens",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.lm_head_top1_q1_local",
+     "prepare_glm53_c1_lm_head_top1_local"
+    ],
+    [
+     "glm53_c1.lm_head_top1_q1",
+     "prepare_glm53_c1_lm_head_top1"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 43820,
+    "cubin_sha256": "9cacbe88d757b1bc3cc27c55e17a0629fc4f9a935bcf8d717d560779c9683cb2",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build_top1",
+    "arguments": {
+     "arch": "sm_103a",
+     "page_claim": true,
+     "q_tokens": 1,
+     "ring_slots": 4,
+     "row_per_lane": true,
+     "tagged": true
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel_top1.cpp"
+    ],
+    "host_source_sha256": "c9d1eff9908689fdf8836188208caf9cc7b7075def14d5898f8290aef21a4aa9"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     1
+    ],
+    [
+     "int64_t",
+     "kDoneWords",
+     299
+    ],
+    [
+     "int64_t",
+     "kHidden",
+     6144
+    ],
+    [
+     "int64_t",
+     "kVocabShard",
+     38720
+    ],
+    [
+     "int64_t",
+     "kPaddedRows",
+     38724
+    ],
+    [
+     "int64_t",
+     "kGridCtas",
+     148
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     512
+    ]
+   ]
+  },
+  "a8179c0d5dbbca5b2961890c": {
+   "key": "a8179c0d5dbbca5b2961890c",
+   "name": "glm53_c1_mla_worker_q4_async_publishTrue_early_tailTrue_exit_triggerTrue_gather_evict_firstTrue_pe_evict_firstTrue_probeTrue_proxy_globalTrue_pushedTrue_skip_frontTrue_h16_fp8_pga406f351fa_bf16w",
+   "family": "mla_worker",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mla_worker_a8179c0d.cu",
+   "source_sha256": "f10edcbf3c5f92f397f5414b2f8a582a1841de10e128a210dab1e379539ee04b",
+   "kernel_symbol": "kernel_glm53_mla_worker",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 222464,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaX",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "InputWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaQ",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "QueryWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "AbsorbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaKV",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "CurPos",
+     "type": "int32"
+    },
+    {
+     "kind": "tensor_map",
+     "name": "KvCache",
+     "type": "CUtensorMap"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVCachePtr",
+     "type": "uint16"
+    },
+    {
+     "kind": "pointer",
+     "name": "PECache",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectionMailbox",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Handoff",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialO",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialLSE",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "OWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "Hidden",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "pointer",
+     "name": "BlockTable",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mla_worker_q4_h16_fp8_full_local",
+     "prepare_glm53_c1_mla_worker_local"
+    ],
+    [
+     "glm53_c1.mla_worker_q4_h16_fp8_full",
+     "prepare_glm53_c1_mla_worker"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 85130,
+    "cubin_sha256": "d1ccafd432869df01b4014a213b8546689183985f5f9a1bffbe925996e2b9d85",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "async_publish": true,
+     "cache_layout": "{\"format\":\"fp8_mla_576\",\"planes\":{\"index_key\":{\"block_size\":64,\"block_stride\":8448,\"offset\":0,\"pitch\":128,\"width\":128},\"index_scale\":{\"block_size\":64,\"block_stride\":8448,\"offset\":8192,\"pitch\":4,\"width\":4},\"latent\":{\"block_size\":64,\"block_stride\":36864,\"offset\":0,\"pitch\":576,\"width\":512},\"rope\":{\"block_size\":64,\"block_stride\":36864,\"offset\":512,\"pitch\":576,\"width\":64}}}",
+     "early_tail": true,
+     "exit_trigger": true,
+     "gather_evict_first": true,
+     "heads": 16,
+     "latent_fp8": true,
+     "pe_evict_first": true,
+     "probe": true,
+     "proxy_global": true,
+     "pushed": true,
+     "q_tokens": 4,
+     "skip_front": true,
+     "stop": "tail",
+     "timeline": false
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp"
+    ],
+    "host_source_sha256": "53f2195bbf9b4a7199c2a8e9492e8e5e4d1aeea89aa81fe5e8ec59f2ff24e88a"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     4
+    ],
+    [
+     "int64_t",
+     "kHeads",
+     16
+    ],
+    [
+     "int64_t",
+     "kLseStride",
+     16
+    ],
+    [
+     "bool",
+     "kLocalIds",
+     false
+    ],
+    [
+     "bool",
+     "kLatentFp8",
+     true
+    ],
+    [
+     "bool",
+     "kRoleParam",
+     false
+    ],
+    [
+     "int64_t",
+     "kHandoffWords",
+     108544
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     559232
+    ],
+    [
+     "int64_t",
+     "kSelectionRows",
+     4
+    ],
+    [
+     "int64_t",
+     "kMaxCacheRows",
+     4194304
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     15212
+    ],
+    [
+     "int64_t[3]",
+     "kAbsorbShape",
+     [
+      128,
+      1,
+      24576
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kQueryShape",
+     [
+      128,
+      4,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kInputShape",
+     [
+      82,
+      12,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kKvbShape",
+     [
+      128,
+      1,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kOShape",
+     [
+      128,
+      16,
+      24576
+     ]
+    ],
+    [
+     "bool",
+     "kS1Input",
+     false
+    ],
+    [
+     "int64_t",
+     "kS1SliceBytes",
+     923648
+    ],
+    [
+     "#define",
+     "GLM53_PAGED_CACHE",
+     "1"
+    ],
+    [
+     "int64_t",
+     "kPagedBlockSize",
+     64
+    ],
+    [
+     "bool",
+     "kPagedLatent",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedLatentStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedLatentOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentPitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedLatentWidth",
+     512
+    ],
+    [
+     "bool",
+     "kPagedLatentScale",
+     false
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleStride",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScalePitch",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleWidth",
+     1
+    ],
+    [
+     "bool",
+     "kPagedRope",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedRopeStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedRopeOffset",
+     512
+    ],
+    [
+     "int64_t",
+     "kPagedRopePitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedRopeWidth",
+     64
+    ],
+    [
+     "bool",
+     "kPagedIndexKey",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyPitch",
+     128
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyWidth",
+     128
+    ],
+    [
+     "bool",
+     "kPagedIndexScale",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleOffset",
+     8192
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScalePitch",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleWidth",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedSentinelRow",
+     2147483647
+    ]
+   ]
+  },
+  "f249b4246105bd748ac674f8": {
+   "key": "f249b4246105bd748ac674f8",
+   "name": "glm53_c1_mla_worker_anchored_q1_h16_fp8_asyncpublish_proxyglobal_pga406f351fa_bf16w",
+   "family": "mla_worker",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mla_worker_f249b424.cu",
+   "source_sha256": "6e38ee51e894df8eb68e97de7cccbd74da62b8e370ceab4192819e730234e3c7",
+   "kernel_symbol": "kernel_glm53_mla_worker",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 222464,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaX",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "InputWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaQ",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "QueryWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "AbsorbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaKV",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "CurPos",
+     "type": "int32"
+    },
+    {
+     "kind": "tensor_map",
+     "name": "KvCache",
+     "type": "CUtensorMap"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVCachePtr",
+     "type": "uint16"
+    },
+    {
+     "kind": "pointer",
+     "name": "PECache",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectionMailbox",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Handoff",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialO",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialLSE",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "OWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "Hidden",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "pointer",
+     "name": "BlockTable",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectRow",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectContext",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mla_worker_anchored_h16_fp8_local",
+     "prepare_glm53_c1_mla_worker_anchored_local"
+    ],
+    [
+     "glm53_c1.mla_worker_anchored_h16_fp8",
+     "prepare_glm53_c1_mla_worker_anchored"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 166042,
+    "cubin_sha256": "4edef3fc8538a443ab43baa342fceff6a4316132364e2615c993ee4df6b8621a",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "anchored": true,
+     "arch": "sm_103a",
+     "async_publish": true,
+     "cache_layout": "{\"format\":\"fp8_mla_576\",\"planes\":{\"index_key\":{\"block_size\":64,\"block_stride\":8448,\"offset\":0,\"pitch\":128,\"width\":128},\"index_scale\":{\"block_size\":64,\"block_stride\":8448,\"offset\":8192,\"pitch\":4,\"width\":4},\"latent\":{\"block_size\":64,\"block_stride\":36864,\"offset\":0,\"pitch\":576,\"width\":512},\"rope\":{\"block_size\":64,\"block_stride\":36864,\"offset\":512,\"pitch\":576,\"width\":64}}}",
+     "heads": 16,
+     "latent_fp8": true,
+     "proxy_global": true,
+     "q_tokens": 1,
+     "timeline": false
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp",
+     "kernel_anchored.cpp"
+    ],
+    "host_source_sha256": "d370cfe1e140e1a941acba7e4db3aefbda5a0fbbd1764ffddcef1531784ce03b"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     1
+    ],
+    [
+     "int64_t",
+     "kHeads",
+     16
+    ],
+    [
+     "int64_t",
+     "kLseStride",
+     16
+    ],
+    [
+     "bool",
+     "kLocalIds",
+     false
+    ],
+    [
+     "bool",
+     "kLatentFp8",
+     true
+    ],
+    [
+     "bool",
+     "kRoleParam",
+     false
+    ],
+    [
+     "int64_t",
+     "kHandoffWords",
+     27136
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ],
+    [
+     "int64_t",
+     "kSelectionRows",
+     4
+    ],
+    [
+     "int64_t",
+     "kMaxCacheRows",
+     4194304
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     15212
+    ],
+    [
+     "int64_t[3]",
+     "kAbsorbShape",
+     [
+      128,
+      1,
+      24576
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kQueryShape",
+     [
+      128,
+      4,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kInputShape",
+     [
+      82,
+      12,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kKvbShape",
+     [
+      128,
+      1,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kOShape",
+     [
+      128,
+      16,
+      24576
+     ]
+    ],
+    [
+     "bool",
+     "kS1Input",
+     false
+    ],
+    [
+     "int64_t",
+     "kS1SliceBytes",
+     923648
+    ],
+    [
+     "#define",
+     "GLM53_PAGED_CACHE",
+     "1"
+    ],
+    [
+     "int64_t",
+     "kPagedBlockSize",
+     64
+    ],
+    [
+     "bool",
+     "kPagedLatent",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedLatentStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedLatentOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentPitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedLatentWidth",
+     512
+    ],
+    [
+     "bool",
+     "kPagedLatentScale",
+     false
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleStride",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScalePitch",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleWidth",
+     1
+    ],
+    [
+     "bool",
+     "kPagedRope",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedRopeStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedRopeOffset",
+     512
+    ],
+    [
+     "int64_t",
+     "kPagedRopePitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedRopeWidth",
+     64
+    ],
+    [
+     "bool",
+     "kPagedIndexKey",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyPitch",
+     128
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyWidth",
+     128
+    ],
+    [
+     "bool",
+     "kPagedIndexScale",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleOffset",
+     8192
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScalePitch",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleWidth",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedSentinelRow",
+     2147483647
+    ]
+   ]
+  },
+  "f4d1f3c5c45a10f40a76226c": {
+   "key": "f4d1f3c5c45a10f40a76226c",
+   "name": "glm53_c1_mla_worker_q4_async_publishTrue_early_tailTrue_exit_triggerTrue_gather_evict_firstTrue_ids_sideTrue_pe_evict_firstTrue_proxy_globalTrue_h16_fp8_pga406f351fa_bf16w",
+   "family": "mla_worker",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/mla_worker_f4d1f3c5.cu",
+   "source_sha256": "863edcfd5ff03e789235638f517b8da1f3bb72d02b230dcadd6aa965866ecc35",
+   "kernel_symbol": "kernel_glm53_mla_worker",
+   "block": [
+    384,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 222464,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "X",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaX",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "InputWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaQ",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "QueryWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "AbsorbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "GammaKV",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "CurPos",
+     "type": "int32"
+    },
+    {
+     "kind": "tensor_map",
+     "name": "KvCache",
+     "type": "CUtensorMap"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVCachePtr",
+     "type": "uint16"
+    },
+    {
+     "kind": "pointer",
+     "name": "PECache",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "SelectionMailbox",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Handoff",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialO",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "PartialLSE",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "KVbWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "OWeight",
+     "type": "float8_e4m3"
+    },
+    {
+     "kind": "pointer",
+     "name": "Hidden",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Final",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "FullEpoch",
+     "type": "uint32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Flags",
+     "type": "uint32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_rank",
+     "type": "int32"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base0",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base1",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base2",
+     "type": "uint64"
+    },
+    {
+     "kind": "scalar",
+     "name": "peer_base3",
+     "type": "uint64"
+    },
+    {
+     "kind": "pointer",
+     "name": "BlockTable",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.mla_worker_q4_h16_fp8_local",
+     "prepare_glm53_c1_mla_worker_local"
+    ],
+    [
+     "glm53_c1.mla_worker_q4_h16_fp8",
+     "prepare_glm53_c1_mla_worker"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 131424,
+    "cubin_sha256": "2b44efd725c97d448f184ef42550ee0c7530523417041045db4d29d62e687953",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "async_publish": true,
+     "cache_layout": "{\"format\":\"fp8_mla_576\",\"planes\":{\"index_key\":{\"block_size\":64,\"block_stride\":8448,\"offset\":0,\"pitch\":128,\"width\":128},\"index_scale\":{\"block_size\":64,\"block_stride\":8448,\"offset\":8192,\"pitch\":4,\"width\":4},\"latent\":{\"block_size\":64,\"block_stride\":36864,\"offset\":0,\"pitch\":576,\"width\":512},\"rope\":{\"block_size\":64,\"block_stride\":36864,\"offset\":512,\"pitch\":576,\"width\":64}}}",
+     "early_tail": true,
+     "exit_trigger": true,
+     "gather_evict_first": true,
+     "heads": 16,
+     "ids_side": true,
+     "latent_fp8": true,
+     "pe_evict_first": true,
+     "proxy_global": true,
+     "q_tokens": 4,
+     "stop": "tail",
+     "timeline": false
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp"
+    ],
+    "host_source_sha256": "9139879c6e935d5d0bc80b5b2c6239f9719bd031494c2c0f7ae2b8ee6a77b86d"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     4
+    ],
+    [
+     "int64_t",
+     "kHeads",
+     16
+    ],
+    [
+     "int64_t",
+     "kLseStride",
+     16
+    ],
+    [
+     "bool",
+     "kLocalIds",
+     false
+    ],
+    [
+     "bool",
+     "kLatentFp8",
+     true
+    ],
+    [
+     "bool",
+     "kRoleParam",
+     false
+    ],
+    [
+     "int64_t",
+     "kHandoffWords",
+     108544
+    ],
+    [
+     "int64_t",
+     "kMailboxBytes",
+     393216
+    ],
+    [
+     "int64_t",
+     "kSelectionRows",
+     4
+    ],
+    [
+     "int64_t",
+     "kMaxCacheRows",
+     4194304
+    ],
+    [
+     "int64_t",
+     "kFlagWords",
+     15212
+    ],
+    [
+     "int64_t[3]",
+     "kAbsorbShape",
+     [
+      128,
+      1,
+      24576
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kQueryShape",
+     [
+      128,
+      4,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kInputShape",
+     [
+      82,
+      12,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kKvbShape",
+     [
+      128,
+      1,
+      32768
+     ]
+    ],
+    [
+     "int64_t[3]",
+     "kOShape",
+     [
+      128,
+      16,
+      24576
+     ]
+    ],
+    [
+     "bool",
+     "kS1Input",
+     false
+    ],
+    [
+     "int64_t",
+     "kS1SliceBytes",
+     923648
+    ],
+    [
+     "#define",
+     "GLM53_PAGED_CACHE",
+     "1"
+    ],
+    [
+     "int64_t",
+     "kPagedBlockSize",
+     64
+    ],
+    [
+     "bool",
+     "kPagedLatent",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedLatentStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedLatentOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentPitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedLatentWidth",
+     512
+    ],
+    [
+     "bool",
+     "kPagedLatentScale",
+     false
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleStride",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScalePitch",
+     1
+    ],
+    [
+     "int64_t",
+     "kPagedLatentScaleWidth",
+     1
+    ],
+    [
+     "bool",
+     "kPagedRope",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedRopeStride",
+     36864
+    ],
+    [
+     "int64_t",
+     "kPagedRopeOffset",
+     512
+    ],
+    [
+     "int64_t",
+     "kPagedRopePitch",
+     576
+    ],
+    [
+     "int64_t",
+     "kPagedRopeWidth",
+     64
+    ],
+    [
+     "bool",
+     "kPagedIndexKey",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyOffset",
+     0
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyPitch",
+     128
+    ],
+    [
+     "int64_t",
+     "kPagedIndexKeyWidth",
+     128
+    ],
+    [
+     "bool",
+     "kPagedIndexScale",
+     true
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleStride",
+     8448
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleOffset",
+     8192
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScalePitch",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedIndexScaleWidth",
+     4
+    ],
+    [
+     "int64_t",
+     "kPagedSentinelRow",
+     2147483647
+    ]
+   ]
+  },
+  "fc8a90165bc028c47de5eb3e": {
+   "key": "fc8a90165bc028c47de5eb3e",
+   "name": "glm53_c1_prologue_q1",
+   "family": "prologue",
+   "served": true,
+   "use": "decode",
+   "source": "csrc/tp4/prologue_fc8a9016.cu",
+   "source_sha256": "e57664548c70e4a1a25ff74f4054b5e2d9174b85801727b483c3a2734c930734",
+   "kernel_symbol": "kernel_glm53_prologue",
+   "block": [
+    256,
+    1,
+    1
+   ],
+   "shared_memory_bytes": 0,
+   "cluster_dimensions": null,
+   "cooperative": false,
+   "use_pdl": true,
+   "function_attributes": [],
+   "parameters": [
+    {
+     "kind": "pointer",
+     "name": "TokenIds",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Position",
+     "type": "int32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Embedding",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "RopeTable",
+     "type": "float32"
+    },
+    {
+     "kind": "pointer",
+     "name": "Hidden",
+     "type": "bfloat16"
+    },
+    {
+     "kind": "pointer",
+     "name": "Freq",
+     "type": "float32"
+    },
+    {
+     "kind": "scalar",
+     "name": "rope_capacity",
+     "type": "int32"
+    }
+   ],
+   "entries": [
+    [
+     "glm53_c1.prologue",
+     "prepare_glm53_c1_prologue"
+    ]
+   ],
+   "recipe": {
+    "arch": "sm_103a",
+    "cubin_bytes": 7126,
+    "cubin_sha256": "e34c7ab1eee8f1841cbb1772d7ebb64696b674a679f374fb10482ae76f0f1add",
+    "include_dirs": [
+     "/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include"
+    ],
+    "max_registers_per_thread": 0,
+    "name": "kernel.cu",
+    "nvrtc_options": [
+     "--gpu-architecture=sm_103a",
+     "-std=c++17",
+     "-default-device",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include",
+     "-I/usr/local/cuda-13.5/targets/sbsa-linux/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+     "-I/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include/cccl",
+     "-I/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/include",
+     "--no-cache"
+    ],
+    "nvrtc_target": "sm_103a",
+    "nvrtc_version": "13.5",
+    "options": [],
+    "qmul4_markers": {},
+    "uniform_mbarrier_lto": false
+   },
+   "toolchain": {
+    "compile_options": [],
+    "nvrtc": "13.5",
+    "python": "3.14.10"
+   },
+   "build": {
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "q_tokens": 1
+    },
+    "architecture": "sm_103a",
+    "host_files": [
+     "kernel.cpp"
+    ],
+    "host_source_sha256": "fcc9dd0536e9159c2f65c6a4e9f702bf01366b85aad94b219f9a0b599bec8b3c"
+   },
+   "host_constants": [
+    [
+     "int64_t",
+     "kQTokens",
+     1
+    ]
+   ]
+  }
+ }
+}

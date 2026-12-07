@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
@@ -38,7 +39,11 @@ from vllm.model_executor.models.utils import (
     make_layers,
     pp_topk_buffers,
 )
-from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.model_executor.layers.fused_moe.runner import shared_add
+from vllm.models.common.ops.fused_allreduce_rms_norm import (
+    fused_allreduce_rms_norm,
+    maybe_pdl_add_rms_norm,
+)
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -53,7 +58,68 @@ from vllm.v1.attention.backends.mla.index_group import (
     get_sparse_mla_index_group_max_rows,
 )
 
+from . import glm53_decode_gemm
 from .glm52_low_latency_gemm import enable_glm52_low_latency_gemm
+
+
+_PGLUE_BOOT = os.environ.get("VLLM_GLM53_PGLUE", "0").strip().lower() not in ("", "0", "off")
+
+
+def _pglue_norm_fp4(layer, hidden_states, residual):
+    """pkern3 N2: post-attention norm + the routed experts' NVFP4 input in one kernel (bit-exact; see glm53_pglue)."""
+    if not _PGLUE_BOOT or residual is None or not _tp1(layer):
+        return None
+    if isinstance(hidden_states, torch.Tensor) and hidden_states.dim() == 2:
+        from .ops import glm53_pglue
+
+        if glm53_pglue.on("normq", hidden_states.shape[0]):
+            gs = glm53_pglue.moe_fp4_gscale(layer.mlp)
+            if gs is not None:
+                return glm53_pglue.add_rms_norm_fp4(
+                    hidden_states, residual, layer.post_attention_layernorm, gs
+                )
+    return None
+
+
+def _tp1(layer) -> bool:
+    return bool(getattr(layer, "input_layernorm_tp1", False))
+
+
+def _add3_rms_norm(
+    pending: "shared_add.SharedAddPending", residual: torch.Tensor, norm: RMSNorm
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """shared + routed + residual -> (rmsnorm, new residual) in one kernel (fuse L4)."""
+    if norm.variance_size_override is not None:
+        return None
+    if pending.routed.shape[0] > shared_add.FOLD_MAX_TOKENS:
+        # pkern3 N1 (VLLM_GLM53_PGLUE add3, prefill rows): the runner folds larger calls only when the item is on.
+        # Stock there is the torch add + the C++ fused_add_rms_norm; this kernel is that pair bit for bit.
+        from .ops.glm53_pglue import add3_rms_norm
+
+        return add3_rms_norm(
+            pending.shared, pending.routed, residual, norm.weight.data, norm.variance_epsilon
+        )
+    from .ops.pdl_add3_rms_norm import pdl_fused_add3_rms_norm
+
+    if shared_add._mode() == "verify":
+        # mtail M4 gate: the stock path on copies (shared + routed, then the
+        # layer's add + RMSNorm), compared bit for bit with the fused kernel.
+        ref_x = pending.shared + pending.routed
+        ref_r = residual.clone()
+        ref = maybe_pdl_add_rms_norm(ref_x, ref_r, norm)
+        if ref is None:
+            ref = norm(ref_x, ref_r)
+        out = pdl_fused_add3_rms_norm(
+            pending.shared, pending.routed, residual, norm.weight.data,
+            norm.variance_epsilon,
+        )
+        if out is not None:
+            shared_add.verifier.check(out[0], out[1], ref[0], ref[1])
+        return out
+    return pdl_fused_add3_rms_norm(
+        pending.shared, pending.routed, residual, norm.weight.data,
+        norm.variance_epsilon,
+    )
 
 
 class DeepseekV32DecoderLayer(torch.nn.Module):
@@ -113,6 +179,8 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 is_sequence_parallel=self.use_sequence_parallel,
             )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # TP 1: the stock norm here is a plain fused add + RMSNorm (no all-reduce).
+        self.input_layernorm_tp1 = parallel_config.tensor_parallel_size == 1
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
@@ -125,12 +193,32 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         residual: torch.Tensor | None,
         attn_in: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        c1v_attn = getattr(self, "_c1v_attn", None)
+        if c1v_attn is not None:
+            return self._c1v_attn_forward(c1v_attn, hidden_states, residual)
         full_num_tokens = positions.shape[0]
         use_sequence_parallel = (
             self.use_sequence_parallel or hidden_states.shape[0] < full_num_tokens
         )
 
-        if residual is None:
+        if isinstance(hidden_states, shared_add.SharedAddPending):
+            # The previous MoE layer left its shared-expert add to this norm.
+            out = None
+            if residual is not None and (
+                use_sequence_parallel or self.input_layernorm_tp1
+            ):
+                out = _add3_rms_norm(hidden_states, residual, self.input_layernorm)
+            if out is not None:
+                hidden_states, residual = out
+            else:
+                hidden_states = hidden_states.materialize()
+                out = None
+        else:
+            out = None
+
+        if out is not None:
+            pass
+        elif residual is None:
             # First layer: hidden_states is the embedding (the residual).
             residual = hidden_states
             # ``attn_in`` is input_layernorm(embedding) already computed fused
@@ -139,7 +227,14 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 attn_in if attn_in is not None else self.input_layernorm(hidden_states)
             )
         elif use_sequence_parallel:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            # Token shard: the PDL-chained add+RMSNorm lets q_a/kv_a prefetch its
+            # weights (GLM-5.3 decode on GB300; None = stock C++ norm).
+            normed = maybe_pdl_add_rms_norm(
+                hidden_states, residual, self.input_layernorm
+            )
+            if normed is None:
+                normed = self.input_layernorm(hidden_states, residual)
+            hidden_states, residual = normed
         else:
             # The previous layer's MLP/MoE output is left un-reduced; fuse its
             # all-reduce into this input_layernorm.
@@ -147,27 +242,79 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 hidden_states, residual, self.input_layernorm
             )
         # self_attn's o_proj runs reduce_results=False; reduce before RMSNorm.
+        # The o_proj may push its rows into the RS stage (then the RS runs pushed).
+        self.self_attn._kattn_rs_ctx = (
+            glm53_decode_gemm.oproj_push_ctx(
+                full_num_tokens, residual, self.post_attention_layernorm, positions.device
+            )
+            if use_sequence_parallel
+            else None
+        )
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        rs_pushed = bool(getattr(self.self_attn, "_kattn_rs_pushed", False))
         if use_sequence_parallel:
-            hidden_states = sp_reduce_scatter(hidden_states)
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
+            # GLM-5.3 on GB300: one kernel for the Lamport RS + add + RMSNorm, reading the
+            # o_proj output unpadded (None = stock RS, then the norm).
+            normed = glm53_decode_gemm.maybe_rs_add_rms_norm(
+                hidden_states, residual, self.post_attention_layernorm, pushed=rs_pushed
             )
+            if normed is None:
+                hidden_states = sp_reduce_scatter(hidden_states)
+                normed = maybe_pdl_add_rms_norm(
+                    hidden_states, residual, self.post_attention_layernorm
+                )
+            if normed is None:
+                normed = self.post_attention_layernorm(hidden_states, residual)
+            hidden_states, residual = normed
         else:
-            hidden_states, residual = fused_allreduce_rms_norm(
-                hidden_states, residual, self.post_attention_layernorm
-            )
+            # pkern3 N2 (VLLM_GLM53_PGLUE normq, TP 1 prefill rows): the stock C++ add + RMSNorm that also writes
+            # the routed experts' NVFP4 input (taken by the MoE prepare); None = stock.
+            c1v_moe = getattr(self, "_c1v_moe", None)
+            if c1v_moe is not None:
+                # GLM-5.3 c1v S1 (captured one-request decode step): reduce the attention output into the
+                # residual stream, then one fused MoE kernel (norm + router + experts + shared + TP
+                # exchange + residual add). The next layer starts from (final, None), as after the embedding.
+                _, residual = fused_allreduce_rms_norm(
+                    hidden_states, residual, self.post_attention_layernorm
+                )
+                return c1v_moe.run(residual), None
+            normed = _pglue_norm_fp4(self, hidden_states, residual)
+            if normed is None:
+                normed = fused_allreduce_rms_norm(
+                    hidden_states, residual, self.post_attention_layernorm
+                )
+            hidden_states, residual = normed
 
         if use_sequence_parallel and not self.use_sequence_parallel:
             # These MLP/expert weights retain their existing TP/EP layout.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-            hidden_states = self.mlp(hidden_states)
+            hidden_states = shared_add.materialize(self.mlp(hidden_states))
             hidden_states = sp_reduce_scatter(hidden_states)
         elif self.use_sequence_parallel and isinstance(self.mlp, DeepseekV2MoE):
             hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
         else:
             hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
+
+    def _c1v_attn_forward(
+        self, stage, hidden_states: torch.Tensor, residual: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """GLM-5.3 c1v S2 (captured one-request decode step): the layer's attention is one or two fused kernels
+        on the reduced residual stream h (input norm, projections, KV append, sparse MLA, o_proj, TP exchange and
+        residual add inside). The MoE then runs as the c1v S1 stage on h', or stock from (norm(h'), residual=h')."""
+        if isinstance(hidden_states, shared_add.SharedAddPending):
+            hidden_states = hidden_states.materialize()
+        if residual is None:
+            # After the embedding or a c1v MoE stage: hidden_states is the reduced stream.
+            h = hidden_states
+        else:
+            # A stock MLP / MoE left its output un-reduced: reduce it into the residual stream.
+            _, h = fused_allreduce_rms_norm(hidden_states, residual, self.input_layernorm)
+        h = stage.run(h)
+        c1v_moe = getattr(self, "_c1v_moe", None)
+        if c1v_moe is not None:
+            return c1v_moe.run(h), None
+        return self.mlp(self.post_attention_layernorm(h)), h
 
 
 class DeepseekV32Model(torch.nn.Module):
@@ -252,10 +399,61 @@ class DeepseekV32Model(torch.nn.Module):
         )
 
         self.aux_hidden_state_layers = tuple[int, ...]()
+        self.final_norm_tp1 = parallel_config.tensor_parallel_size == 1
+        if parallel_config.tensor_parallel_size > 1:
+            # register the fused RS + add + RMSNorm A/B (VLLM_GLM53_RS_NORM=ab) at init
+            glm53_decode_gemm.rs_norm_mode()
+        # mtail M1 (fuse L5a): MoE finalize over real receive rows as a
+        # post-GEMM2 hook (VLLM_GLM53_FINALIZE).
+        from .ops import moe_finalize
+
+        self._finalize_mode = moe_finalize.mode()
+        # moex: MoE tail on the Lamport transport (VLLM_MOEX_TAIL: stock / m1 / a1, A/B-able).
+        from .ops import moex_tail
+
+        self._moex_tail = moex_tail.mode()
+        # moex (b1): trtllm routing as a prepared metadata slot (VLLM_MOEX_ROUTE, default off).
+        from .ops import moex_route
+
+        self._moex_route = moex_route.mode()
+        # frecv: the fused receive of the target MoE dispatch (VLLM_FRECV, default off).
+        from .ops import frecv
+
+        self._frecv = frecv.mode()
+        # htd3: vendored FlashInfer Lamport dispatch (VLLM_HTD3_A2A, default off; stamps for profiling).
+        from .ops import htd3_a2a
+
+        self._htd3_a2a = htd3_a2a.mode()
+        if shared_add.register(parallel_config.tensor_parallel_size):
+            for layer in self.layers:
+                mlp = getattr(layer, "mlp", None)
+                if isinstance(mlp, DeepseekV2MoE) and mlp.experts is not None:
+                    mlp.experts.fold_shared_add = True
+        # pkern3 K3 glue pack (VLLM_GLM53_PGLUE, P trays): build its JIT module at boot when requested.
+        from .ops import glm53_pglue
+
+        glm53_pglue.prebuild()
         self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _c1v_prepare(self, num_tokens: int):
+        """GLM-5.3 c1v (VLLM_GLM53_C1V=1): build the fused-kernel stages at the first eager forward; return them
+        only inside vLLM's FULL graph capture of a one-request decode step (else None: stock layers)."""
+        from . import c1v
+
+        if not c1v.enabled():
+            c1v.log_off_once()
+            return None
+        ctx = getattr(self, "_c1v_ctx", None)
+        if ctx is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            from .c1v.executor import build
+
+            ctx = self._c1v_ctx = build(self)
+        return ctx if c1v.capturing_full_decode(num_tokens) else None
 
     def forward(
         self,
@@ -264,7 +462,31 @@ class DeepseekV32Model(torch.nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if self._finalize_mode != "0":
+            from .ops import moe_finalize
+
+            moe_finalize.install(self.layers, moe_finalize.active())
+        if self._moex_tail is not None:
+            from .ops import moex_tail
+
+            moex_tail.install(self.layers)
+        if self._moex_route is not None:
+            from .ops import moex_route
+
+            moex_route.install(self.layers)
+        if self._frecv is not None:
+            from .ops import frecv
+
+            frecv.install(self.layers)
+        if self._htd3_a2a is not None:
+            from .ops import htd3_a2a
+
+            htd3_a2a.install(self.layers)
         full_num_tokens = positions.shape[0]
+        c1v_step = self._c1v_prepare(full_num_tokens)
+        if c1v_step is not None:
+            # c1v S2's per-step inputs (RoPE rows, first position); a no-op without the attention stage.
+            c1v_step.attn_step(positions)
         use_sequence_parallel = self.use_sequence_parallel or (
             self.shardq_sequence_parallel
             and is_sequence_parallel_active(
@@ -316,11 +538,41 @@ class DeepseekV32Model(torch.nn.Module):
             start=self.start_layer,
         ):
             if idx in self.aux_hidden_state_layers:
+                hidden_states = shared_add.materialize(hidden_states)
                 aux_hidden_states.append(
                     hidden_states if residual is None else hidden_states + residual
                 )
+            if c1v_step is not None:
+                layer._c1v_moe = None if use_sequence_parallel else c1v_step.moe.get(idx)
+                layer._c1v_attn = None if use_sequence_parallel else c1v_step.attn_stage(idx)
             hidden_states, residual = layer(positions, hidden_states, residual, attn_in)
+            if c1v_step is not None:
+                layer._c1v_moe = None
+                layer._c1v_attn = None
             attn_in = None
+        if c1v_step is not None:
+            # c1v S2: every rank's indexer cache gets the step's index keys (a no-op without the attention stage).
+            c1v_step.attn_finish()
+        if self._moex_tail is not None:
+            # moex a1f: the last MoE layer's round closes on a side stream; join it here.
+            from .ops import moex_tail
+
+            moex_tail.join_pending()
+
+        if isinstance(hidden_states, shared_add.SharedAddPending):
+            out = None
+            if get_pp_group().is_last_rank and (
+                use_sequence_parallel or self.final_norm_tp1
+            ):
+                out = _add3_rms_norm(hidden_states, residual, self.norm)
+            if out is None:
+                hidden_states = hidden_states.materialize()
+            else:
+                hidden_states, residual = out
+                return self._finish_normed(
+                    hidden_states, use_sequence_parallel, full_num_tokens,
+                    aux_hidden_states,
+                )
 
         if not get_pp_group().is_last_rank:
             # PP send/recv needs full-token, TP-replicated tensors.
@@ -340,6 +592,29 @@ class DeepseekV32Model(torch.nn.Module):
 
         if use_sequence_parallel:
             hidden_states, _ = self.norm(hidden_states, residual)
+            return self._finish_normed(
+                hidden_states, use_sequence_parallel, full_num_tokens,
+                aux_hidden_states,
+            )
+        if residual is None and c1v_step is not None:
+            # The last layer ran the c1v MoE stage: hidden_states is the reduced residual stream.
+            hidden_states = self.norm(hidden_states)
+            return self._finish_normed(
+                hidden_states, use_sequence_parallel, full_num_tokens, aux_hidden_states
+            )
+        hidden_states, _ = fused_allreduce_rms_norm(hidden_states, residual, self.norm)
+        return self._finish_normed(
+            hidden_states, use_sequence_parallel, full_num_tokens, aux_hidden_states
+        )
+
+    def _finish_normed(
+        self,
+        hidden_states: torch.Tensor,
+        use_sequence_parallel: bool,
+        full_num_tokens: int,
+        aux_hidden_states: list,
+    ):
+        if use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]
                 packed_hidden_states = torch.cat(
@@ -352,10 +627,6 @@ class DeepseekV32Model(torch.nn.Module):
                 )
             else:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-        else:
-            hidden_states, _ = fused_allreduce_rms_norm(
-                hidden_states, residual, self.norm
-            )
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -464,6 +735,19 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if self.config.model_type == "glm_moe_dsa":
             enable_glm52_low_latency_gemm(self, vllm_config.model_config.dtype)
+        from . import c1v
+
+        if c1v.enabled():
+            c1v.register_lm(self)  # GLM-5.3 c1v S4: the target head's peer-memory logits
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        from . import c1v
+
+        if c1v.enabled():
+            logits = c1v.head_logits(hidden_states)
+            if logits is not None:
+                return logits
+        return super().compute_logits(hidden_states)
 
     def set_moe_parameters(self):
         # Same as the base, but keyed on the MoE block type rather than the

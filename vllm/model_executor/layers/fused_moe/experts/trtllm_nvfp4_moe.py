@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.fused_moe import glm53_cute_swapab
 from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
@@ -77,6 +78,11 @@ class TrtLlmNvFp4ExpertsBase:
     ):
         self.moe_config = moe_config
         self.quant_config = quant_config
+        # GLM-5.3: decode token-tile rule for the trtllm-gen MoE tactic
+        # (VLLM_TRTLLM_MOE_TILE; default auto = on).
+        from vllm.model_executor.layers.fused_moe import trtllm_moe_tile
+
+        trtllm_moe_tile.register()
         # Quantize the input here (deferred from prepare) to capture a per-token
         # global scale, instead of a static one.
         self.per_token_activation = per_token_activation
@@ -222,6 +228,74 @@ class TrtLlmNvFp4ExpertsBase:
         if self.gemm1_alpha is not None:
             replace_parameter(layer, "gemm1_alpha", self.gemm1_alpha)
             self.gemm1_alpha = layer.gemm1_alpha
+
+        # GLM-5.3: CuTe swap-AB copy of the weights (built before the
+        # trtllm-gen shuffle); JIT-compile its kernels now, outside any capture.
+        self._glm53_cute = getattr(layer, "_glm53_cute_swapab", None)
+        if self._glm53_cute is not None:
+            self._warmup_glm53_cute()
+
+    def _run_glm53_cute(
+        self, cw, hidden_states, block_scale, topk_ids, topk_weights, output,
+        global_num_experts, routing=None,
+    ):
+        return glm53_cute_swapab.run(
+            cw,
+            hidden_states,
+            block_scale,
+            topk_ids,
+            topk_weights,
+            output,
+            self.quant_config.g1_alphas,
+            self.quant_config.a2_gscale,
+            self.quant_config.g2_alphas,
+            global_num_experts,
+            self.topk,
+            self.local_num_experts,
+            self.ep_rank,
+            routing=routing,
+        )
+
+    def _verify_glm53_cute_rows(
+        self, cw, hidden_states, block_scale, topk_ids, topk_weights, routed,
+        global_num_experts,
+    ) -> None:
+        glm53_cute_swapab.verify_rows(
+            cw, hidden_states, block_scale, topk_ids, topk_weights, routed,
+            self.quant_config.g1_alphas, self.quant_config.a2_gscale,
+            self.quant_config.g2_alphas, global_num_experts, self.topk,
+            self.local_num_experts, self.ep_rank,
+        )
+
+    def _warmup_glm53_cute(self) -> None:
+        cw = self._glm53_cute
+        dev = cw["w1"].device
+        num_experts = self.moe_config.num_experts
+        m = 8
+        hidden = torch.zeros(m, cw["w1"].shape[2], dtype=torch.uint8, device=dev)
+        scale = torch.ones(
+            m, cw["w1"].shape[2] * 2 // 16, dtype=torch.float8_e4m3fn, device=dev
+        )
+        first = self.ep_rank * self.local_num_experts
+        ids = (
+            first + torch.arange(self.topk, device=dev, dtype=torch.int32)
+        ) % num_experts
+        ids = ids.unsqueeze(0).expand(m, -1).contiguous()
+        weights = torch.full((m, self.topk), 1.0 / self.topk, device=dev)
+        out = torch.empty(m, cw["w2"].shape[1], dtype=torch.bfloat16, device=dev)
+        glm53_cute_swapab.prepare(cw, self.g1_scale_c, self.quant_config.g1_alphas)
+        # verify mode runs both epilogues; compile both (nothing is recorded here).
+        variants = ("stock", "exact") if glm53_cute_swapab.mode() == "verify" else (None,)
+        # kgemm EW: in ab mode warm both arms' FC1 (with / without early weights).
+        for arm_ctx in glm53_cute_swapab.warmup_arms():
+            with arm_ctx:
+                for variant in variants:
+                    glm53_cute_swapab.run(
+                        cw, hidden, scale, ids, weights, out, self.quant_config.g1_alphas,
+                        self.quant_config.a2_gscale, self.quant_config.g2_alphas, num_experts,
+                        self.topk, self.local_num_experts, self.ep_rank, variant=variant,
+                    )
+        torch.cuda.synchronize(dev)
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -372,6 +446,17 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         assert self.quant_config.w1_scale is not None
         assert self.quant_config.w2_scale is not None
 
+        # GLM-5.3: zero rows on a CuTe-enabled layer (an EP rank that received
+        # nothing, an empty eager call): an empty result, nothing launched (what
+        # FusedMoEKernel intends for an empty problem). The trtllm-gen call
+        # rejects zero rows, and under VLLM_GLM53_CUTE_SWAPAB=only there are no
+        # trtllm-gen weights to call.
+        cw = getattr(self, "_glm53_cute", None)
+        if hidden_states.shape[0] == 0 and cw is not None:
+            return glm53_cute_swapab.empty_result(
+                output, topk_weights, self.topk, self.moe_config.hidden_dim
+            )
+
         # Per-token: input is unquantized, quantize it here. Otherwise it was
         # already quantized in prepare() with the static global scale.
         if self.expects_unquantized_inputs:
@@ -383,6 +468,87 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         output1_scale_gate_scalar = self.quant_config.g1_alphas
         # With output=None the caller consumes the UnfinalizedMoEOutput itself.
         defer = output is not None and self._uses_post_gemm2_hook(topk_ids.shape[0])
+        # moex (b1): an installed hook may supply the routing as a prepared metadata slot.
+        route_hook = getattr(self, "routing_metadata_hook", None)
+        routing_metadata = (
+            route_hook.slot(topk_ids, topk_weights) if route_hook is not None else None
+        )
+        # mstep: frecv may hand over the CuTe path's moe_sort outputs instead (CuteSlot);
+        # only the CuTe path takes it, trtllm-gen then routes itself.
+        cute_routing = None
+        if getattr(routing_metadata, "cute_slot", False):
+            cute_routing, routing_metadata = routing_metadata, None
+
+        # GLM-5.3: decode calls may take the CuTe DSL swap-AB MoE instead
+        # (VLLM_GLM53_CUTE_SWAPAB; default off), finalized or handed to a
+        # post-GEMM2 hook unfinalized.
+        cute_verify = False
+        cute_verify_rows = False
+        cute_ok = (
+            cw is not None
+            and per_token_scale is None
+            and glm53_cute_swapab.decode_sized(
+                hidden_states.shape[0], self.topk, global_num_experts
+            )
+        )
+        if cute_ok and output is not None and not defer:
+            if glm53_cute_swapab.mode() == "verify":
+                cute_verify = not torch.cuda.is_current_stream_capturing()
+            elif glm53_cute_swapab.active():
+                self._run_glm53_cute(
+                    cw, hidden_states, block_scale, topk_ids, topk_weights,
+                    output, global_num_experts, routing=cute_routing,
+                )
+                return None
+        elif cute_ok and glm53_cute_swapab.active():
+            # A post-GEMM2 hook (moex's a1 / M1) or the caller finalizes: hand
+            # over CuTe's unfinalized GEMM2 rows instead of trtllm-gen's.
+            h1b = None
+            if defer:
+                # kh1b: moex a1f takes this combine -> FC2 may push the one-k rows itself.
+                # kdec1: also with frecv's CuTe routing slot (moe_sort's outputs, written
+                # by the dispatch; h1b_target decides per round kind and knob).
+                from vllm.models.deepseek_v32.nvidia.ops import moex_tail
+
+                h1b = moex_tail.h1b_target(
+                    self.post_gemm2_hook,
+                    topk_ids,
+                    topk_weights,
+                    output,
+                    self.moe_config.hidden_dim,
+                )
+            unfinalized = glm53_cute_swapab.run_unfinalized(
+                cw,
+                hidden_states,
+                block_scale,
+                topk_ids,
+                topk_weights,
+                self.quant_config.g1_alphas,
+                self.quant_config.a2_gscale,
+                self.quant_config.g2_alphas,
+                global_num_experts,
+                self.topk,
+                self.local_num_experts,
+                self.ep_rank,
+                routing=cute_routing,
+                h1b=h1b,
+            )
+            if defer:
+                self._run_post_gemm2_hook(unfinalized, output)
+                return None
+            return unfinalized
+        elif cute_ok and glm53_cute_swapab.mode() == "verify":
+            # Unfinalized trtllm-gen rows go to a hook or the caller: compare rows.
+            cute_verify_rows = not torch.cuda.is_current_stream_capturing()
+        if cw is not None and glm53_cute_swapab.only():
+            # This layer's trtllm-gen weights are stand-ins. Only per-token
+            # activation scales get here (zero rows returned above); the MID
+            # decode recipe never enables them (they need the
+            # quantization_config.moe.activation='nvfp4_per_token' override).
+            raise RuntimeError(
+                "VLLM_GLM53_CUTE_SWAPAB=only does not support per-token "
+                "activation scales, and no trtllm-gen weights exist to fall back to"
+            )
 
         # Invoke kernel.
         flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe(
@@ -420,19 +586,32 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
             tune_max_num_tokens=min(
                 fi_moe_largest_bucket(self.moe_config), self._get_chunk_size()
             ),
+            **({} if routing_metadata is None else {"routing_metadata": routing_metadata}),
         )
+        if route_hook is not None and routing_metadata is None:
+            route_hook.learn(topk_ids, topk_weights)
         if defer:
-            self._run_post_gemm2_hook(
-                convert_flashinfer_moe_output(
-                    flashinfer_output,
-                    do_finalize=False,
-                    num_tokens=topk_ids.shape[0],
-                    top_k=self.topk,
-                ),
-                output,
+            routed = convert_flashinfer_moe_output(
+                flashinfer_output,
+                do_finalize=False,
+                num_tokens=topk_ids.shape[0],
+                top_k=self.topk,
             )
+            if cute_verify_rows:
+                self._verify_glm53_cute_rows(
+                    cw, hidden_states, block_scale, topk_ids, topk_weights, routed,
+                    global_num_experts,
+                )
+            self._run_post_gemm2_hook(routed, output)
             return None
         if output is not None:
+            if cute_verify:
+                glm53_cute_swapab.verify(
+                    cw, hidden_states, block_scale, topk_ids, topk_weights, output,
+                    self.quant_config.g1_alphas, self.quant_config.a2_gscale,
+                    self.quant_config.g2_alphas, global_num_experts, self.topk,
+                    self.local_num_experts, self.ep_rank,
+                )
             return None
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
@@ -441,6 +620,11 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
             top_k=self.topk,
         )
         assert isinstance(routed_output, UnfinalizedMoEOutput)
+        if cute_verify_rows:
+            self._verify_glm53_cute_rows(
+                cw, hidden_states, block_scale, topk_ids, topk_weights, routed_output,
+                global_num_experts,
+            )
         return routed_output
 
     def apply(
@@ -567,6 +751,11 @@ class TrtLlmNvFp4ExpertsMonolithic(
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         import flashinfer
 
+        # GLM-5.3: VLLM_GLM53_CUTE_SWAPAB=only leaves no trtllm-gen weights,
+        # and the CuTe path is wired into the modular experts only.
+        assert not (
+            getattr(self, "_glm53_cute", None) is not None and glm53_cute_swapab.only()
+        ), "VLLM_GLM53_CUTE_SWAPAB=only needs the modular trtllm-gen NVFP4 experts"
         assert self._supports_activation(activation)
         assert a1q_scale is not None or self.expects_unquantized_inputs
         assert self.quant_config.w1_scale is not None

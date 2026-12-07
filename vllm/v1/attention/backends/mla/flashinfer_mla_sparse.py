@@ -4,6 +4,7 @@
 
 import bisect
 import functools
+import os
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -306,6 +307,14 @@ class FlashInferMLASparseMetadataBuilder(
             supports_dcp_with_varlen=True,
         )
 
+    def build(self, *args, **kwargs):
+        # GLM-5.3 pkern2: a new step invalidates the union lists (glm53_smla_union).
+        if _smla_union_boot():
+            from vllm.models.deepseek_v32.nvidia.ops import glm53_smla_union
+
+            glm53_smla_union.bump_step()
+        return super().build(*args, **kwargs)
+
 
 class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilder):
     """Metadata builder for the SM100 TRT-LLM sparse MLA kernel."""
@@ -596,9 +605,12 @@ class _PrimsTSPlans:
         kv_cache_format: str,
         max_topk: int,
         return_lse: bool,
+        a1_schedule: bool = False,
     ) -> dict[int, tuple[object, torch.Tensor]]:
-        """{capacity: (wrapper, qo_indptr of a full call)} for one geometry."""
-        key = (device, buckets, heads, kv_cache_format, max_topk, return_lse)
+        """{capacity: (wrapper, qo_indptr of a full call)} for one geometry.
+        `a1_schedule`: plan under the GLM-5.3 ksmla A1 schedule override
+        (`glm53_dattn.prims_ts_schedule`; bit-identical outputs)."""
+        key = (device, buckets, heads, kv_cache_format, max_topk, return_lse, a1_schedule)
         plans = self._plans.get(key)
         if plans is not None:
             return plans
@@ -620,23 +632,59 @@ class _PrimsTSPlans:
             kv_cache_format=kv_cache_format,
             return_lse=return_lse,
         )
-        size = max(
-            get_prims_ts_sparse_mla_decode_workspace_size(device, rows, heads, **kwargs)
-            for rows in buckets
-        )
-        if self._workspace is None or self._workspace.numel() < size:
-            self._workspace = torch.empty(size, dtype=torch.uint8, device=device)
-        plans = {}
-        for rows in buckets:
-            plan = BatchSparseMLADecodePagedTSWrapper(self._workspace)
-            plan.plan(device, rows, heads, **kwargs)
-            qo_indptr = torch.arange(rows + 1, dtype=torch.int32, device=device)
-            plans[rows] = (plan, qo_indptr)
+        from vllm.model_executor.layers import glm53_dattn
+
+        # The A1 override changes the schedule (and so the workspace size): size and
+        # plan under the same policy.
+        with glm53_dattn.prims_ts_schedule(a1_schedule):
+            size = max(
+                get_prims_ts_sparse_mla_decode_workspace_size(
+                    device, rows, heads, **kwargs
+                )
+                for rows in buckets
+            )
+            if self._workspace is None or self._workspace.numel() < size:
+                self._workspace = torch.empty(size, dtype=torch.uint8, device=device)
+            plans = {}
+            for rows in buckets:
+                plan = BatchSparseMLADecodePagedTSWrapper(self._workspace)
+                plan.plan(device, rows, heads, **kwargs)
+                qo_indptr = torch.arange(rows + 1, dtype=torch.int32, device=device)
+                plans[rows] = (plan, qo_indptr)
         self._plans[key] = plans
         return plans
 
 
 _prims_ts_plans = _PrimsTSPlans()
+
+
+def _dattn_use_prims_ts(num_heads: int) -> bool:
+    from vllm.model_executor.layers import glm53_dattn
+
+    return glm53_dattn.use_prims_ts(num_heads)
+
+
+# GLM-5.3 pkern2: prefill sparse MLA on 2-token union tiles (ops/glm53_smla_union.py).
+# Boot: VLLM_GLM53_SMLA_UNION=1 (on) or ab (planned, off until the per-call value is 1).
+# Per call (eager prefill attention): on iff VLLM_GLM53_SMLA_UNION == "1" (same-server A/B
+# through /collective_rpc pkern_setenv). Calls with fewer than _SMLA_UNION_MIN_TOKENS rows
+# keep the per-token kernel.
+_SMLA_UNION_MIN_TOKENS = int(os.environ.get("VLLM_GLM53_SMLA_UNION_MIN_TOKENS", "256"))
+_smla_union_stats = {"calls": 0, "tokens": 0}
+
+
+def _smla_union_boot() -> bool:
+    return os.environ.get("VLLM_GLM53_SMLA_UNION", "0").strip().lower() not in ("", "0", "off")
+
+
+def _smla_union_on() -> bool:
+    return os.environ.get("VLLM_GLM53_SMLA_UNION", "0").strip() == "1"
+
+
+def _get_smla_union(device: torch.device):
+    from vllm.models.deepseek_v32.nvidia.ops import glm53_smla_union
+
+    return glm53_smla_union.get_union_sparse_mla(device)
 
 
 @functools.cache
@@ -867,6 +915,52 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.lse_base_on_e = True
             self.prims_ts_format = _PRIMS_TS_FORMATS[kv_cache_dtype]
             self.prims_ts_buckets = _prims_ts_row_buckets(vllm_config)
+        # GLM-5.3 dattn (VLLM_GLM53_DATTN): prims_ts for pure-decode calls where it
+        # wins (TP only; planned at startup like the stock prims_ts path).
+        from vllm.model_executor.layers import glm53_dattn
+
+        self.dattn_prims_ts = False
+        if (
+            not self.use_prims_ts
+            and glm53_dattn.may_use_prims_ts(self.num_heads)
+            and vllm_config.parallel_config.decode_context_parallel_size <= 1
+            and _prims_ts_unsupported_reason(vllm_config, kv_cache_dtype) is None
+        ):
+            glm53_dattn.register_ab()
+            self.dattn_prims_ts = True
+            self.prims_ts_format = _PRIMS_TS_FORMATS[kv_cache_dtype]
+            self.prims_ts_buckets = _prims_ts_row_buckets(vllm_config)
+        # GLM-5.3 pkern2 union tiles (prefill rows only; 64 heads, per-tensor FP8 KV, no DCP).
+        self.smla_union_ok = bool(
+            _smla_union_boot()
+            and self.num_heads == 64
+            and kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and not self.use_prims_ts
+            and vllm_config.parallel_config.decode_context_parallel_size <= 1
+            and _prims_ts_unsupported_reason(vllm_config, kv_cache_dtype) is None
+        )
+        if _smla_union_boot():
+            logger.info_once(
+                "glm53_smla_union: %s (heads %d, kv %s)",
+                "enabled" if self.smla_union_ok else "NOT applicable",
+                self.num_heads,
+                kv_cache_dtype,
+            )
+        # GLM-5.3 kmla2 (VLLM_GLM53_KMLA): CuTe DSL decode sparse MLA on pure-decode calls.
+        from vllm.model_executor.layers import glm53_kmla
+
+        self.kmla_max_rows = 0
+        if (
+            glm53_kmla.enabled()
+            and not self.use_prims_ts
+            and vllm_config.parallel_config.decode_context_parallel_size <= 1
+        ):
+            glm53_kmla.register_ab()
+            self.kmla_max_rows = glm53_kmla.max_rows_from_config(vllm_config)
+            glm53_kmla.prepare(self.num_heads, self.kmla_max_rows)
+        # kmla3 debug (VLLM_GLM53_KMLA_DUMP=<dir>, eager servers): save the inputs of selected decode calls.
+        self.kmla_dump = glm53_kmla.dump_enabled()
+        self.kmla_dp_rank = vllm_config.parallel_config.data_parallel_rank
 
     def _prepare_mqa_kernel(
         self,
@@ -886,6 +980,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                 self.bmm2_scale *= layer._k_scale_float
 
     def _get_prims_ts_plans(self, device: torch.device, heads: int, max_topk: int):
+        from vllm.model_executor.layers import glm53_dattn
+
         return _prims_ts_plans.get(
             device,
             self.prims_ts_buckets,
@@ -893,9 +989,32 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.prims_ts_format,
             max_topk,
             self.need_to_return_lse_for_decode,
+            # GLM-5.3 ksmla A1: dattn's pure-decode prims_ts plans only.
+            a1_schedule=self.dattn_prims_ts and glm53_dattn.smla_sched_enabled(),
         )
 
     def reserve_workspace(self) -> None:
+        if self.smla_union_ok:
+            # Plan (and compile) the union-tile kernels before graph capture / serving.
+            _get_smla_union(
+                torch.device(
+                    current_platform.device_type,
+                    torch.accelerator.current_device_index(),
+                )
+            )
+        if self.dattn_prims_ts:
+            # Plan (and compile) every row capacity before serving starts; dattn
+            # runs prims_ts on pure-decode calls only, so no prefill peak to claim.
+            if self.topk_indices_buffer is not None:
+                self._get_prims_ts_plans(
+                    torch.device(
+                        current_platform.device_type,
+                        torch.accelerator.current_device_index(),
+                    ),
+                    self.num_heads,
+                    self.topk_indices_buffer.shape[1],
+                )
+            return
         if not self.use_prims_ts:
             return
         heads = self.num_heads * self.dcp_world_size
@@ -1036,6 +1155,64 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             is_decode=True,
         )
 
+    def _forward_smla_union(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        valid_counts: torch.Tensor,
+        layer: AttentionLayer,
+        block_size: int,
+    ) -> tuple[torch.Tensor, None]:
+        """Prefill rows of `q` [T, 64, 576] (E4M3) on 2-token union tiles: adjacent tokens'
+        heads form one 128-row 2-CTA tile over the union of their selections, each token's
+        rows masked to its own keys (glm53_smla_union). An odd last token runs the per-token
+        kernel. Same scales as _forward_prims_ts."""
+        num_tokens = q.shape[0]
+        rows, _ = flat_kv_row_view(kv_cache.view(torch.float8_e4m3fn), block_size)
+        kv_descale = layer._k_scale_float
+        softmax_scale = self.scale * layer._q_scale_float * kv_descale
+        out = q.new_empty((num_tokens, q.shape[1], self.kv_lora_rank), dtype=torch.bfloat16)
+        union = _get_smla_union(q.device)
+
+        def tail(lo: int, hi: int) -> None:
+            o, _ = self._forward_mqa_kernel(
+                q[lo:hi],
+                kv_cache,
+                topk_indices[lo:hi],
+                valid_counts[lo:hi],
+                layer=layer,
+                block_size=block_size,
+                is_decode=False,
+            )
+            out[lo:hi].copy_(o)
+
+        union.run(
+            q.contiguous(),
+            rows,
+            topk_indices,
+            valid_counts,
+            softmax_scale,
+            kv_descale,
+            out,
+            odd_tail_fn=tail,
+            # Same step, same indexer output, same row layout -> same union lists.
+            cache_key=(kv_cache.stride(0), block_size),
+        )
+        _smla_union_stats["calls"] += 1
+        _smla_union_stats["tokens"] += num_tokens
+        if _smla_union_stats["calls"] == 1 or _smla_union_stats["calls"] % 20000 == 0:
+            logger.info(
+                "glm53_smla_union: engaged (%d calls, %d tokens so far; this call %d rows; "
+                "union builds %d, reuses %d)",
+                _smla_union_stats["calls"],
+                _smla_union_stats["tokens"],
+                num_tokens,
+                union.builds,
+                union.reuses,
+            )
+        return out, None
+
     def _forward_mqa_kernel(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -1054,8 +1231,43 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             else:
                 q = torch.cat(q, dim=-1)
 
-        if self.use_prims_ts:
+        if is_decode and self.kmla_dump:
+            from vllm.model_executor.layers import glm53_kmla
+
+            glm53_kmla.maybe_dump(
+                self, q, kv_cache, topk_indices, seq_lens, layer, block_size
+            )
+
+        if is_decode and self.kmla_max_rows and not isinstance(
+            self.index_group, HiSparseMLAIndexGroup
+        ):
+            from vllm.model_executor.layers import glm53_kmla
+
+            if glm53_kmla.active():
+                res = glm53_kmla.try_forward(
+                    self, q, kv_cache, topk_indices, layer, block_size
+                )
+                if res is not None:
+                    return res
+
+        if self.use_prims_ts or (
+            self.dattn_prims_ts
+            and is_decode
+            and _dattn_use_prims_ts(q.shape[1])
+        ):
             return self._forward_prims_ts(
+                q, kv_cache, topk_indices, seq_lens, layer, block_size
+            )
+
+        if (
+            self.smla_union_ok
+            and not is_decode
+            and q.dtype == torch.float8_e4m3fn
+            and q.shape[0] >= _SMLA_UNION_MIN_TOKENS
+            and q.shape[1] == 64
+            and _smla_union_on()
+        ):
+            return self._forward_smla_union(
                 q, kv_cache, topk_indices, seq_lens, layer, block_size
             )
 
@@ -1140,6 +1352,9 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                 bmm2_scale=self.bmm2_scale,
                 sparse_mla_top_k=sparse_topk_capacity,
                 return_lse=lse is not None,
+                # GLM-5.3 MID: False behind the fused W_UK + query pack kernel above 35 rows
+                # (its PDL early launch beside that tensor-core kernel slows the fmha by 2-5 us).
+                enable_pdl=getattr(layer, "_glm53_fmha_pdl", None) if is_decode else None,
                 **extra_kwargs,
             )
         out = out[:, :num_heads]

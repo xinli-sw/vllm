@@ -526,7 +526,20 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         common_attn_metadata: "CommonAttentionMetadata",
         fast_build: bool = False,
     ) -> T:
-        req_id_per_token = self._build_req_id_per_token(common_attn_metadata)
+        from vllm.v1.worker.gpu.spec_decode import c1fuse as _c1f
+
+        if _c1f.meta_skip():
+            # GLM-5.3 c1fuse C: unread by the c1v S2 / S3 graphs; kept for a stock consumer (meta_flush).
+            req_id_per_token = self.req_id_per_token_buffer[
+                : common_attn_metadata.num_actual_tokens
+            ]
+            _c1f.meta_defer(
+                lambda cm=common_attn_metadata: self._build_req_id_per_token(cm)
+            )
+            if _c1f.meta_poison():
+                req_id_per_token.fill_(1)
+        else:
+            req_id_per_token = self._build_req_id_per_token(common_attn_metadata)
 
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,

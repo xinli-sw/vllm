@@ -311,6 +311,64 @@ _FP8_BLOCK = 128
 _SM90_WORKSPACE_CAPACITIES = (64, 256, 1024)
 
 
+def _epcomm_fix_next_base_knobs() -> None:
+    """epcomm: let FlashInfer's `_next` NVFP4 export build workspaces >= 1024 tokens.
+
+    Its adapter builds the base config from the legacy default knobs before it
+    applies native knobs; the legacy >= 1024-token profiles use (256, 256, 256)
+    tiles, which the `_next` NVFP4 kernel rejects ("nvfp4 does not support
+    (N=256, K=4x-instruction) tiles"), so even the max_num_batched_tokens-sized
+    default workspace fails. Keep the base tile at N=128 (the small-batch
+    profile's); the native knobs replace the geometry afterwards.
+    """
+    import flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe as pkg
+
+    orig = pkg.default_knobs
+    if getattr(orig, "_epcomm_next_fix", False):
+        return
+
+    def fixed(num_tokens, *args, **kwargs):
+        knobs = orig(num_tokens, *args, **kwargs)
+        tile = tuple(knobs.get("mma_tiler_mnk", ()))
+        if kwargs.get("dtype", "nvfp4") == "nvfp4" and len(tile) == 3 and tile[1] == 256:
+            knobs["mma_tiler_mnk"] = (tile[0], 128, tile[2])
+        return knobs
+
+    fixed._epcomm_next_fix = True  # type: ignore[attr-defined]
+    pkg.default_knobs = fixed
+
+    # VLLM_MEGAMOE_MAX_SMS=N caps the persistent megakernel's grid (FlashInfer's
+    # problem-level max_sm_count, not a tuning knob) so side-stream kernels (the
+    # shared expert) can run next to it; needs knobs without a fallback cluster.
+    max_sms = os.environ.get("VLLM_MEGAMOE_MAX_SMS", "").strip()
+    if max_sms:
+        import dataclasses
+
+        from flashinfer.moe_ep.backends.mega.kernel.sm100 import standard_cutedsl
+
+        cls = standard_cutedsl._StandardBlockScaledBackend
+        orig_cfg = cls._workspace_config
+        if not getattr(orig_cfg, "_epcomm_max_sms", False):
+
+            def capped(self, fleet):
+                config = orig_cfg(self, fleet)
+                if getattr(config, "kernel_variant", "inference") == "inference":
+                    config = dataclasses.replace(config, max_sm_count=int(max_sms))
+                return config
+
+            capped._epcomm_max_sms = True  # type: ignore[attr-defined]
+            cls._workspace_config = capped
+
+    # An earlier revision of this path also skipped FlashInfer's per-forward
+    # refresh of fc1_alpha / fc2_alpha / fc1_norm_const here. That is wrong: vLLM
+    # passes those per-expert scales per forward (the config holds None), the
+    # workspace buffers start as torch.ones and only stage_inputs fills them, and
+    # workspaces with fixed knobs are pooled across layers whose scales differ.
+    # With the skip the kernel ran with unit scales (P/D smoke test: 4.27 / 9.66 nats).
+    # The refresh stays; a valid cheaper form is one fused copy of the three
+    # vectors per layer instead of three DtoD copies.
+
+
 def sm90_fp8_block_moe_ep_weights(
     w13: torch.Tensor,
     w13_scale: torch.Tensor,
@@ -481,6 +539,28 @@ class FlashInferMoeEp:
                     "fc1_norm_const": None,
                 }
             # In-kernel fc2 reduce keeps its default (off).
+            # epcomm: VLLM_MEGAMOE_KERNEL_NAME (e.g. sm100_nvfp4_nvfp4_bf16_cutedsl_next),
+            # VLLM_MEGAMOE_KERNEL_VARIANT (genphase: the _next export's decode variant,
+            # every workspace <= 1024 tokens/rank, CUTE_DSL_ARCH=sm_103a) and
+            # VLLM_MEGAMOE_KNOBS (auto, or a JSON knob dict, e.g. an offline-tuned winner).
+            extra_kwargs: dict[str, Any] = {}
+            if kname := os.environ.get("VLLM_MEGAMOE_KERNEL_NAME", "").strip():
+                extra_kwargs["kernel_name"] = kname
+            if kvariant := os.environ.get("VLLM_MEGAMOE_KERNEL_VARIANT", "").strip():
+                extra_kwargs["kernel_variant"] = kvariant
+            knobs_env = os.environ.get("VLLM_MEGAMOE_KNOBS", "").strip()
+            knobs_value: Any = None
+            if knobs_env == "auto":
+                knobs_value = "auto"
+            elif knobs_env.startswith("{"):
+                import json
+
+                knobs_value = {
+                    key: tuple(val) if isinstance(val, list) else val
+                    for key, val in json.loads(knobs_env).items()
+                }
+            if kname.endswith("_next") and isinstance(knobs_value, dict):
+                _epcomm_fix_next_base_knobs()
             megakernel = config_cls(
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
@@ -488,8 +568,9 @@ class FlashInferMoeEp:
                 fast_math=True,
                 apply_routing_weights_before_fc2=apply_topk_in_fc1,
                 combine_dtype="bf16",
-                knobs=None,
+                knobs=knobs_value,
                 **scale_kwargs,
+                **extra_kwargs,
             )
         else:
             megakernel = api.DeepGemmMegaMoeConfig(
@@ -548,10 +629,22 @@ class FlashInferMoeEp:
         )
         # Created collectively, in the same order on every EP rank.
         self._workspaces: list[tuple[int, Any]] = []
-        if sm90_format is not None:
+        # epcomm: VLLM_MEGAMOE_WORKSPACES=64,256,1024 also gives SM100/SM103 small
+        # capacity profiles (the default workspace is sized for max_num_tokens, and
+        # the default knobs follow the capacity), selected per step by the DP-wide
+        # token count like the SM90 ones.
+        extra_capacities = tuple(
+            int(c)
+            for c in os.environ.get("VLLM_MEGAMOE_WORKSPACES", "").replace(" ", "").split(",")
+            if c
+        )
+        capacities = (
+            _SM90_WORKSPACE_CAPACITIES if sm90_format is not None else extra_capacities
+        )
+        if capacities:
             self._workspaces = [
                 (capacity, self._mega_layer.create_workspace(capacity))
-                for capacity in _SM90_WORKSPACE_CAPACITIES
+                for capacity in sorted(capacities)
                 if capacity < moe.max_num_tokens
             ]
         self._device = weights.w13.device
@@ -561,9 +654,13 @@ class FlashInferMoeEp:
         self._top_k = moe.experts_per_token
         self._epilogue: FlashInferMoeEpEpilogue | None = epilogue
         # SM107 uses FlashInfer's owned output, which reduces only the live rows.
+        # epcomm: VLLM_MEGAMOE_OUTPUT_VIEW=1 returns the workspace's output view for
+        # every model (no output copy on the MoE critical path; the caller consumes it
+        # before the next MoE layer reuses the workspace).
         self._return_workspace_view = (
-            moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
-        )
+            moe.routing_method is RoutingMethodType.DeepseekV4
+            or os.environ.get("VLLM_MEGAMOE_OUTPUT_VIEW", "").strip() in ("1", "true", "on")
+        ) and not sm107
         self._sm90_format = sm90_format
         logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
 

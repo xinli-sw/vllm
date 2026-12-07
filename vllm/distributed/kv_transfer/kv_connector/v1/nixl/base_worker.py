@@ -86,6 +86,7 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
+from vllm.utils.extensible_tensor import RDMA_MAX_CHUNK_BYTES, rdma_chunk_bytes
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
@@ -117,6 +118,82 @@ _SHARED_REGION_GROUP_ID = -1
 _INVALID_PEER_MIN_BACKOFF_S = 1.0
 _INVALID_PEER_MAX_BACKOFF_S = 60.0
 _MAX_HYBRID_BLOCK_SPLIT = 128
+
+# Largest NIXL memory registration. A larger KV region registers one piece per
+# driver allocation, as the extensible KV cache backs it (`rdma_chunk_bytes`
+# from the region base), which avoids a DMA-BUF RDMA registration issue seen
+# with large VMM allocations. Both sides derive the pieces from the stride.
+_NIXL_MAX_REG_BYTES = RDMA_MAX_CHUNK_BYTES
+
+
+def _registration_pieces(
+    start: int, end: int, regions: set[tuple[int | None, int]]
+) -> list[tuple[int, int]]:
+    """(addr, len) pieces that register the range [start, end).
+
+    A range longer than one rdma_chunk_bytes(stride) piece splits every piece
+    from `start` when all its regions start at `start` with one block stride:
+    the extensible KV cache's allocations, and the rule
+    `_split_rows_at_reg_pieces` cuts descriptor rows by.
+    """
+    length = end - start
+    strides = {stride for _, stride in regions}
+    piece = rdma_chunk_bytes(next(iter(strides))) if len(strides) == 1 else 0
+    if (
+        piece <= 0
+        or length <= piece
+        or any(base != start for base, _ in regions)
+    ):
+        if length > _NIXL_MAX_REG_BYTES:
+            logger.warning(
+                "NIXL registers a %d-byte KV range whole: its regions do not "
+                "share its base and block stride.",
+                length,
+            )
+        return [(start, length)]
+    return [(addr, min(piece, end - addr)) for addr in range(start, end, piece)]
+
+
+def _split_rows_at_reg_pieces(
+    rows: np.ndarray, region_base: int, block_stride: int, num_blocks: int
+) -> np.ndarray:
+    """Cut a region's Nx5 strided rows at its registration pieces.
+
+    NIXL prepares a strided row only inside one registration. Every item lies
+    within one block and pieces are whole blocks from the region base, so each
+    item stays in one piece; item order, and so descriptor ids, are unchanged.
+    """
+    piece = rdma_chunk_bytes(block_stride)
+    if piece <= 0 or num_blocks * block_stride <= piece:
+        return rows
+    start = rows[:, 0].astype(np.int64) - region_base
+    end = start + (rows[:, 4].astype(np.int64) - 1) * rows[:, 3].astype(np.int64)
+    end += rows[:, 1].astype(np.int64)
+    assert (start >= 0).all(), "strided row below its region base"
+    crossing = np.flatnonzero(start // piece != (end - 1) // piece).tolist()
+    if not crossing:
+        return rows
+    parts: list[np.ndarray] = []
+    prev = 0
+    for i in crossing:
+        parts.append(rows[prev:i])
+        addr, length, device_id, stride, count = rows[i].tolist()
+        done = 0
+        while done < count:
+            first = addr - region_base + done * stride
+            limit = (first // piece + 1) * piece  # end of the current piece
+            n = min(count - done, (limit - first + stride - 1) // stride)
+            assert first + (n - 1) * stride + length <= limit, (addr, piece)
+            parts.append(
+                np.array(
+                    [[region_base + first, length, device_id, stride, n]],
+                    dtype=np.uint64,
+                )
+            )
+            done += n
+        prev = i + 1
+    parts.append(rows[prev:])
+    return np.concatenate(parts)
 
 
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
@@ -918,10 +995,13 @@ class NixlBaseConnectorWorker:
         )
         if sleep_mode or explicit_backends:
             config = nixl_agent_config(backends=[], capture_telemetry=True)
+        # Whether the agent locks itself, so other threads may post transfers.
+        self._nixl_sync_rw = False
         if config is not None and nixl_thread_sync_t is not None:
             # Handshake threads load remote agents while others post, and NIXL
             # only locks the agent given a sync mode. RW keeps posting concurrent.
             config.sync_mode = nixl_thread_sync_t.NIXL_THREAD_SYNC_RW
+            self._nixl_sync_rw = True
         self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
         if sleep_mode:
             # Keep slept pages unpinned, for this agent only; UCX_* env vars win.
@@ -1748,6 +1828,11 @@ class NixlBaseConnectorWorker:
         )
 
         registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
+        # (region base, block stride) of the regions in each registration range;
+        # a None base keeps the range in one registration.
+        range_regions: dict[tuple[int, str], set[tuple[int | None, int]]] = (
+            defaultdict(set)
+        )
         region_mem_types: list[str] = []
         seen_base_addresses: list[int] = []
         seen_region_keys: list[tuple[int, int]] = []
@@ -1972,6 +2057,10 @@ class NixlBaseConnectorWorker:
                     ]
 
             for base_addr, block_len, block_stride in region_specs:
+                is_mamba_region = isinstance(layer_spec, MambaSpec)
+                range_regions[storage_key].add(
+                    (None if is_mamba_region else base_addr, block_stride)
+                )
                 # Overlaid groups can page the same bytes with different page
                 # sizes (DSv4.1 SWA, indexer and compressor caches), so views at
                 # one address share a region only if their block_len matches.
@@ -2076,14 +2165,26 @@ class NixlBaseConnectorWorker:
             if mem_type == "DRAM" and self._skip_dram_xfer:
                 continue
             ranges_for_mem_type = [
-                (start, end - start, device_id, "")
-                for (_, cache_mem_type), (
+                (piece_start, piece_len, device_id, "")
+                for range_key, (
                     start,
                     end,
                     device_id,
                 ) in registration_ranges.items()
-                if cache_mem_type == mem_type
+                if range_key[1] == mem_type
+                for piece_start, piece_len in _registration_pieces(
+                    start, end, range_regions[range_key]
+                )
             ]
+            num_ranges = sum(key[1] == mem_type for key in registration_ranges)
+            if len(ranges_for_mem_type) > num_ranges:
+                logger.info(
+                    "NIXL registers %d %s KV ranges as %d pieces of <= %d bytes.",
+                    num_ranges,
+                    mem_type,
+                    len(ranges_for_mem_type),
+                    _NIXL_MAX_REG_BYTES,
+                )
             descs = self.nixl_wrapper.get_reg_descs(ranges_for_mem_type, mem_type)
             self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
             self._registered_descs.append(descs)
@@ -2150,6 +2251,13 @@ class NixlBaseConnectorWorker:
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
+        # kvx1 TP-dedup pull (VLLM_KVX1_DEDUP=1): map the TP peers' KV buffers over
+        # CUDA IPC. A collective over the TP group; None when off or not applicable.
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kvx1_dedup import (
+            KvDedup,
+        )
+
+        self._kvx1 = KvDedup.setup(self, kv_caches)
 
     def _ple_page_len(self) -> int:
         """Transfer length of one PLE state page.
@@ -2395,13 +2503,18 @@ class NixlBaseConnectorWorker:
         assert base_addresses, "Local KV cache base addresses must not be empty."
         device_id = self.device_id
         parts = [
-            self._block_strided_descs(
+            _split_rows_at_reg_pieces(
+                self._block_strided_descs(
+                    base_addresses[i],
+                    self.block_len_per_layer[i] // block_size_ratio,
+                    self.block_stride_per_layer[i],
+                    self.region_num_blocks[i],
+                    block_size_ratio,
+                    device_id,
+                ),
                 base_addresses[i],
-                self.block_len_per_layer[i] // block_size_ratio,
                 self.block_stride_per_layer[i],
                 self.region_num_blocks[i],
-                block_size_ratio,
-                device_id,
             )
             for i in range(len(base_addresses))
         ]
@@ -2459,8 +2572,16 @@ class NixlBaseConnectorWorker:
 
             addr = base_addr + rank_offset
             count = region_num_blocks[i]
-            strided_descs.append(
-                (addr, local_block_len, device_id, block_strides[i], count)
+            # The remote registers a > 4 GiB region in pieces (same rule).
+            strided_descs.extend(
+                _split_rows_at_reg_pieces(
+                    self._pack_strided_descs(
+                        [(addr, local_block_len, device_id, block_strides[i], count)]
+                    ),
+                    base_addr,
+                    block_strides[i],
+                    count,
+                ).tolist()
             )
         return self._pack_strided_descs(strided_descs)
 
@@ -3520,6 +3641,13 @@ class NixlBaseConnectorWorker:
         failed_recv_reqs |= self._get_lease_lapsed_recvs(
             done_recving - failed_recv_reqs
         )
+        # kvx1 TP-dedup: hold landed requests until their push to the TP peers has
+        # landed too; release the ones whose push completed.
+        kvx1 = getattr(self, "_kvx1", None)
+        if kvx1 is not None:
+            done_recving, failed_recv_reqs = kvx1.hold_and_release(
+                done_recving, failed_recv_reqs
+            )
 
         if len(done_sending) > 0 or len(done_recving) > 0:
             logger.debug(
@@ -4396,6 +4524,16 @@ class NixlBaseConnectorWorker:
         # Replaced peers can still serve queued requests. Invalid peers reject
         # new reads, but must retain descriptors until outstanding handles end.
         invalid -= self._engines_with_inflight_transfers()
+        kvx1 = getattr(self, "_kvx1", None)
+        if kvx1 is not None and kvx1.pushing:
+            # kvx1 TP-dedup: a request whose READs have landed is held, across calls, until
+            # its push to the TP peers lands; its post-processing still looks up the engine.
+            invalid -= {
+                meta.remote.engine_id
+                for req_id in kvx1.pushing
+                if (meta := self._recving_metadata.get(req_id)) is not None
+                and meta.remote is not None
+            }
         for engine_id in (replaced - busy) | invalid:
             self._cleanup_remote_engine(engine_id, log_eviction=False)
             logger.info(

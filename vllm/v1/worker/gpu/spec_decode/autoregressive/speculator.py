@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.lockstep_ab import get_lockstep_ab
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
@@ -23,6 +24,10 @@ logger = init_logger(__name__)
 
 class AutoRegressiveSpeculator(DraftModelSpeculator):
     """Shared CUDA graph and decode loop for autoregressive speculators."""
+
+    # GLM-5.3 c1v S3 dglue: this propose's draft prefill replayed a graph in which
+    # the draft stage owns the bookkeeping (set by propose).
+    _c1v_owns_rt: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -104,6 +109,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
     def on_prefill_begin(self, num_reqs: int) -> None: ...
 
+    def on_prefill_tail(self, num_reqs: int) -> None:
+        """End of the draft prefill's own work, inside its CUDA graph when it
+        has one (kdraft G1); `on_prefill_end` runs after the replay, eagerly."""
+
     def on_prefill_end(self, num_reqs: int) -> None: ...
 
     def on_multi_step_decode_begin(self, num_reqs: int) -> None: ...
@@ -115,7 +124,57 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         """Whether each draft step writes a new KV position."""
         return True
 
+    def _ab_graph_managers(self) -> list[SpeculatorCudaGraphManager]:
+        return [
+            m
+            for m in (self.prefill_cudagraph_manager, self.decode_cudagraph_manager)
+            if m is not None
+        ]
+
+    def _select_ab_graphs(self) -> None:
+        """Point each graph manager at the FULL graphs of the current
+        lock-step A/B arm (see `capture`)."""
+        ab = get_lockstep_ab()
+        if ab is None:
+            return
+        arm = ab.current_arm()
+        for manager in self._ab_graph_managers():
+            graphs_by_arm = getattr(manager, "ab_graphs_by_arm", None)
+            if graphs_by_arm is not None:
+                manager.graphs = graphs_by_arm[arm]
+
     def capture(self) -> None:
+        ab = get_lockstep_ab()
+        if ab is None or not ab.enabled:
+            self._capture()
+            return
+        # In-server A/B of a feature inside the draft step (e.g. the DP
+        # vocab-parallel draft head): capture each arm's FULL graphs. PIECEWISE
+        # graphs cover only the draft model's forward, whose head runs after
+        # it, so they are captured once (with arm 0).
+        managers = self._ab_graph_managers()
+        saved_descs = [m._capture_descs for m in managers]
+        graphs_by_arm: list[dict[int, dict]] = [{} for _ in managers]
+        for arm in (0, 1):
+            for manager, descs in zip(managers, saved_descs):
+                manager.graphs = {}
+                manager._capture_descs = (
+                    descs
+                    if arm == 0
+                    else {
+                        mode: d for mode, d in descs.items() if mode == CUDAGraphMode.FULL
+                    }
+                )
+            with ab.force_arm(arm):
+                self._capture()
+            for i, manager in enumerate(managers):
+                graphs_by_arm[i][arm] = manager.graphs
+        for i, manager in enumerate(managers):
+            manager._capture_descs = saved_descs[i]
+            manager.ab_graphs_by_arm = graphs_by_arm[i]
+        self._select_ab_graphs()
+
+    def _capture(self) -> None:
         logger.info("Capturing autoregressive speculator...")
         self.last_token_indices.zero_()
         # As in dummy runs, -1 keeps draft steps from writing KV through a
@@ -198,9 +257,16 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 decode_batch_desc, num_speculative_steps
             )
 
-        self._prepare_decode_inputs(
-            input_batch, num_rejected, num_reqs, skip_attn, decode_batch_desc
-        )
+        if self._c1v_owns_rt and decode_batch_desc.cg_mode == CUDAGraphMode.FULL:
+            # GLM-5.3 c1v S3 dglue: the draft stage's step graph takes its inputs
+            # from the stage's own kernels; the stock decode inputs have no reader.
+            pass
+        else:
+            if self._c1v_owns_rt:
+                self.model.c1v_glue_flush(self, num_reqs)
+            self._prepare_decode_inputs(
+                input_batch, num_rejected, num_reqs, skip_attn, decode_batch_desc
+            )
 
         num_tokens_across_dp = (
             decode_batch_sync.num_tokens_across_dp
@@ -259,6 +325,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 )
 
             self.current_draft_step.fill_(step)
+            if hasattr(self.model, "c1v_draft_step"):
+                self.model.c1v_draft_step = step  # GLM-5.3 c1v S3: the step this forward records
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.decode_cudagraph_manager is not None
                 self.decode_cudagraph_manager.run_fullgraph(batch_desc)
@@ -331,10 +399,17 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         idx_mapping = self.idx_mapping[:num_reqs]
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        # GLM-5.3 c1v S3 dglue: in a draft-step graph whose forwards the draft
+        # stage owns, no kernel reads the slot mappings, the attention metadata
+        # or the step counter (the stage's kernels take block table + position).
+        owns = getattr(self.model, "c1v_owns", None)
+        s3_owned = owns is not None and owns(num_tokens_padded, cudagraph_runtime_mode)
 
         for step in range(1, num_speculative_steps):
-            if attn_metadata is not None and (
-                self.advance_draft_positions or step == 1
+            if (
+                not s3_owned
+                and attn_metadata is not None
+                and (self.advance_draft_positions or step == 1)
             ):
                 self.block_tables.compute_slot_mappings(
                     idx_mapping,
@@ -344,7 +419,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 )
                 self._update_draft_decode_metadata(attn_metadata, num_reqs)
 
-            self.current_draft_step.fill_(step)
+            if not s3_owned:
+                self.current_draft_step.fill_(step)
+            if hasattr(self.model, "c1v_draft_step"):
+                self.model.c1v_draft_step = step  # GLM-5.3 c1v S3: the step this forward records
             self._decode(
                 num_reqs,
                 num_tokens_padded,

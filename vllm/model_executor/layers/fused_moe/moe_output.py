@@ -35,6 +35,10 @@ class UnfinalizedMoEOutput:
     # Row t * top_k + k holds route (t, k): the permute map is the identity apart
     # from its -1 slots, and the row count is num_tokens * top_k on every rank.
     route_major: bool = False
+    # kh1b (H1b): non-zero = the CuTe FC2 epilogue already pushed every single-local-expert
+    # receive row into moex a1f's Lamport combine, and this is the address of the combine input
+    # buffer it wrote the own rows into; only moex a1f with its matching skip may consume this.
+    h1b_own: int = 0
 
 
 def route_major_moe_output(

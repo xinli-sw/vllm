@@ -55,6 +55,7 @@ from vllm.v1.engine import (
     UtilityOutput,
 )
 from vllm.v1.engine.coordinator import DPCoordinator
+from vllm.v1.engine.dp_soft_rank import SoftRankPolicy, soft_rank_configured
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
@@ -1668,6 +1669,9 @@ class DPAsyncMPClient(AsyncMPClient):
                         count_slice = slice(ranks[0], ranks[-1] + 1)
                         sliced_counts = counts[count_slice]
                         self.lb_engines = sliced_counts
+                        soft_rank = getattr(self, "soft_rank", None)
+                        if soft_rank is not None:
+                            soft_rank.on_snapshot(len(sliced_counts))
                         logger.debug(
                             "Received counts: %s (%s)", sliced_counts, count_slice
                         )
@@ -1801,6 +1805,9 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
 
+        # Opt-in slot-aware redirect of DP-rank-pinned requests (dp_soft_rank).
+        self.soft_rank: SoftRankPolicy | None = None
+
         super().__init__(
             vllm_config,
             executor_class,
@@ -1813,6 +1820,14 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         assert len(self.core_engines) > 1
         self._prepared_elastic_ep: tuple[int, int] | None = None
+
+        if soft_rank_configured():
+            sched_config = vllm_config.scheduler_config
+            self.soft_rank = SoftRankPolicy(
+                len(self.core_engines),
+                sched_config.max_num_active_seqs or sched_config.max_num_seqs,
+                client_index,
+            )
 
         self.eng_start_index = (
             len(self.core_engines) * self.client_index
@@ -1874,6 +1889,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             # fixed tie-break bias without affecting load-aware decisions when
             # scores actually differ.
             self.eng_start_index = (self.eng_start_index + 1) % num_engines
+        elif self.soft_rank is not None and request.data_parallel_rank is not None:
+            # A pinned request whose rank has no free slot goes to the least
+            # occupied rank with one in its pool (queue state only).
+            eng_index = self.soft_rank.choose(
+                eng_index, self.lb_engines, request.request_id
+            )
 
         chosen_engine = self.core_engines[eng_index]
         # Record which engine is chosen for this request, to handle aborts.
