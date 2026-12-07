@@ -1,0 +1,19 @@
+{
+  "source": "https://github.com/xinli-sw/InferenceX/issues/1 (GLM-5.3 NVFP4 on GB300 (Dynamo + vLLM): AgentX results), opened 2026-12-07 UTC",
+  "image": "vllm/vllm-openai:glm53-arm64-cu135-d6f7e54",
+  "date": "2026-12-07",
+  "inferencex": "xinli-sw/InferenceX branch glm53-gb300-dynamo-vllm-agentx, commit 403b7fd5f2d9502474176f274fffbc674806ed09",
+  "system": "GB300, Dynamo + vLLM, NVFP4, MTP speculative decoding, FP8 KV cache; one-hour AgentX run per point",
+  "note": "p90_interactivity is 1 / p90 of the full-response inter-token latency (tok/s/user); tput_per_gpu counts input (cached included) and output tokens over every prefill and decode GPU; gsm8k is null where the issue has no GSM8K run",
+  "points": [
+    {"point": "c1-tp8", "conc": 1, "recipe": "agg-variants.yaml:override_tp8_c1", "layout": "aggregated TP8 (2 trays)", "gpus": 8, "p90_interactivity": 560.44, "tput_per_gpu": 3644, "ttft_p50": 0.23, "ttft_p90": 0.46, "e2e_p50": 2.24, "e2e_p90": 9.79, "gsm8k": 0.9735},
+    {"point": "c1-tp4", "conc": 1, "recipe": "agg-variants.yaml:override_tp4_c1", "layout": "aggregated TP4 (1 tray)", "gpus": 4, "p90_interactivity": 411.88, "tput_per_gpu": 6194, "ttft_p50": 0.26, "ttft_p90": 0.86, "e2e_p50": 2.69, "e2e_p90": 13.44, "gsm8k": 0.9757},
+    {"point": "c48", "conc": 48, "recipe": "disagg-pp4-variants.yaml:override_2p1d_pp4_dp8tp4_c48", "layout": "2 prefill PP4 + DP8xTP4 decode", "gpus": 40, "p90_interactivity": 337.63, "tput_per_gpu": 9189, "ttft_p50": 0.36, "ttft_p90": 0.79, "e2e_p50": 1.74, "e2e_p90": 7.83, "gsm8k": 0.9780},
+    {"point": "c112", "conc": 112, "recipe": "disagg-pp4-variants.yaml:override_3p1d_pp4_dp8tp4_c112", "layout": "3 prefill PP4 + DP8xTP4 decode", "gpus": 44, "p90_interactivity": 327.83, "tput_per_gpu": 17358, "ttft_p50": 0.42, "ttft_p90": 1.65, "e2e_p50": 2.11, "e2e_p90": 8.57, "gsm8k": 0.9773},
+    {"point": "c140", "conc": 140, "recipe": "disagg-pp4-variants.yaml:override_3p1d_pp4_dp8tp4_c140", "layout": "3 prefill PP4 + DP8xTP4 decode", "gpus": 44, "p90_interactivity": 323.29, "tput_per_gpu": 21430, "ttft_p50": 0.44, "ttft_p90": 1.65, "e2e_p50": 2.07, "e2e_p90": 8.64, "gsm8k": 0.9780},
+    {"point": "c150", "conc": 150, "recipe": "disagg-pp4-variants.yaml:override_2p1d_pp4_dp8tp4_c150", "layout": "2 prefill PP4 + DP8xTP4 decode", "gpus": 40, "p90_interactivity": 301.94, "tput_per_gpu": 25144, "ttft_p50": 0.57, "ttft_p90": 2.16, "e2e_p50": 2.36, "e2e_p90": 9.48, "gsm8k": 0.9780},
+    {"point": "c312", "conc": 312, "recipe": "disagg-pp4-variants.yaml:override_4p1d_pp4_dp8tp4_c312", "layout": "4 prefill PP4 + DP8xTP4 decode", "gpus": 48, "p90_interactivity": 266.89, "tput_per_gpu": 44632, "ttft_p50": 0.70, "ttft_p90": 2.68, "e2e_p50": 2.71, "e2e_p90": 10.86, "gsm8k": 0.9773},
+    {"point": "c544", "conc": 544, "recipe": "disagg-pp4-variants.yaml:override_5p1d_pp4_dp8tp4_c544", "layout": "5 prefill PP4 + DP8xTP4 decode", "gpus": 52, "p90_interactivity": 233.85, "tput_per_gpu": 63760, "ttft_p50": 1.77, "ttft_p90": 4.09, "e2e_p50": 3.85, "e2e_p90": 13.74, "gsm8k": null},
+    {"point": "c704", "conc": 704, "recipe": "disagg-pp4-variants.yaml:override_6p1d_pp4_dep16_c704", "layout": "6 prefill PP4 + DEP16 decode", "gpus": 40, "p90_interactivity": 154.61, "tput_per_gpu": 96787, "ttft_p50": 1.71, "ttft_p90": 3.41, "e2e_p50": 4.71, "e2e_p90": 20.05, "gsm8k": 0.9712}
+  ]
+}
